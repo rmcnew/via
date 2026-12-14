@@ -125,6 +125,7 @@ Consequences for agents:
 | [`src/main.rs`](src/main.rs) | Binary entry point. |
 | [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) | Development container definition. |
 | [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
+| [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. The current architecture is in [`initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md). |
 | [`SECURITY.md`](SECURITY.md) | Vulnerability reporting policy. |
 | [`CODEOWNERS`](CODEOWNERS) | Required reviewers for all paths. |
 | [`LICENSE`](LICENSE) | GNU Affero General Public License v3.0 (AGPL-3.0). |
@@ -192,8 +193,8 @@ Stop and ask before:
 - Adding, removing, or upgrading a dependency, other than adding a crate from the core stack
   (see [§12](#12-dependencies-and-licensing)).
 - Making a foundational design decision not already settled in
-  [§8.3](#83-core-technology-stack) (for example, the text buffer data structure, the
-  configuration format, or the plugin model).
+  [§8.3](#83-core-technology-stack) or in the design documents in `designs/` (for example,
+  anything listed in a design document's open questions).
 - Introducing any `unsafe` code.
 - Changing a public API or contract that other modules depend on.
 - Intentionally deviating from Vim behavior (see [§10](#10-vim-compatibility)).
@@ -469,10 +470,18 @@ them without a strong reason.
 | Regular expressions | [`fancy-regex`](https://docs.rs/fancy-regex) (0.21.x), Perl-compatible subset only | Rules in [§10.1](#101-regular-expressions) |
 | Error types | [`thiserror`](https://docs.rs/thiserror) (2.x) | Rules in [§6.1](#61-error-handling) |
 | Design by Contract | [`contracts`](https://docs.rs/contracts) (0.6.x) | Rules in [§7](#7-design-by-contract) |
+| Text buffer | [`ropey`](https://docs.rs/ropey) (1.6.x) | Store ranges, marks, and cursors as byte offsets; convert to `ropey`'s char indices only at its API boundary. Hand rope clones (O(1)) to background work instead of sharing locks. Design: §5 |
+| Syntax highlighting | [`tree-sitter`](https://docs.rs/tree-sitter) (0.27.x) plus per-language grammar crates | Grammars are compiled in behind Cargo features; loading grammars at runtime would need `unsafe` ([§6.3](#63-unsafe-code)). Grammar crates for the languages listed in design §9.2 may be added; others need approval. Parse in a background worker. Design: §9 |
+| Configuration | [`serde`](https://docs.rs/serde) (1.x) with [`toml`](https://docs.rs/toml) (1.x) | TOML files only; reject unknown keys (`deny_unknown_fields`) and report errors with file, line, and key path. Design: §17 |
+| SSH | [`openssh`](https://docs.rs/openssh) (0.11.x) with [`openssh-sftp-client`](https://docs.rs/openssh-sftp-client) (0.15.x) | Uses the system `ssh` with native multiplexing and `KnownHosts::Strict`; file I/O over SFTP. Build remote commands with `arg` (shell-escaped), never `raw_arg` with untrusted text. Design: §10.3 |
+| AI agents | [`agent-client-protocol`](https://docs.rs/agent-client-protocol) (5.x) | `via` is an ACP client only, on stable protocol v1. Agents run in the project's environment. Design: §16 |
 
-All are licensed MIT or MIT/Apache-2.0, which is compatible with AGPL-3.0. Versions listed
-are those current when the decision was made; use the version in `Cargo.lock` once the crate is
-added.
+"Design" refers to the sections of
+[`designs/initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md).
+
+Licenses: MIT or MIT/Apache-2.0 for most crates, Apache-2.0 for `agent-client-protocol`, and
+MPL-2.0 for `contracts`; all are compatible with AGPL-3.0. Versions listed are those current
+when the decision was made; use the version in `Cargo.lock` once the crate is added.
 
 ### 8.4 Terminal UI with ratatui
 
@@ -843,8 +852,8 @@ Notes:
       applicable and examples that use `?`.
 - [ ] All public types implement `Debug` and the other applicable standard traits.
 - [ ] New behavior has tests; bug fixes have regression tests.
-- [ ] Uses the core stack (tokio, ratatui, fancy-regex, thiserror, contracts) rather than
-      alternatives; fancy-regex match `Result`s are handled.
+- [ ] Uses the core stack in [§8.3](#83-core-technology-stack) rather than alternatives;
+      fancy-regex match `Result`s are handled.
 - [ ] Patterns go through the Perl-subset validation in
       [§10.1](#101-regular-expressions); no Vim regex syntax is introduced.
 - [ ] Patterns are built with `multi_line(true)` (and `crlf(true)` for CRLF buffers);
