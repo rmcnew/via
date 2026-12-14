@@ -519,8 +519,9 @@ when the decision was made; use the version in `Cargo.lock` once the crate is ad
   background services, and shutdown signals.
 - **Use tokio's async APIs, not blocking ones.** Use `tokio::fs`, `tokio::process::Command`,
   `tokio::time::sleep`, and `tokio::net` instead of their `std` equivalents. Run unavoidable
-  blocking calls and CPU-heavy work (large regex searches, diffing big files) with
-  `tokio::task::spawn_blocking`.
+  blocking calls and CPU-heavy background work (diffing big files, search previews and match
+  counts) with `tokio::task::spawn_blocking`. Searches that are part of a command run
+  synchronously in the core instead (see [§10.1](#101-regular-expressions)).
 - **Communicate through channels.** Use `tokio::sync::mpsc` for commands and events,
   `oneshot` for request/response, `watch` for latest-value state, and `broadcast` for fan-out.
   Prefer bounded channels so that a slow consumer applies backpressure.
@@ -606,18 +607,18 @@ deliberate, settled deviation from Vim.
   correctly.
 - **Line anchors follow the Vim convention: `^` and `$` match at every line of the buffer.**
   This is Perl's `/m` behavior, enabled by default.
-  - Build every pattern with `RegexBuilder::multi_line(true)`. Enable `crlf(true)` **only for
-    CRLF-formatted buffers**: while `crlf(true)` makes `$` match before `\r\n` line endings
-    (without it, `$` never matches on a CRLF line), it also makes `^` and `$` treat bare `\r`
-    as a line break and prevents `.` from matching `\r` (unlike Perl, where `.` matches `\r`).
-    Leave `crlf(false)` on LF-formatted buffers so embedded `\r` characters are not treated as
-    line breaks.
+  - Build every pattern with `RegexBuilder::multi_line(true)` and `crlf(false)`. Buffer text
+    uses `\n` as its only line break: files with CRLF line endings have their CRs removed on
+    read and restored on write, as in Vim. A stray `\r` in a buffer is ordinary text that
+    patterns match with `\r`. Never enable `crlf(true)` on buffer text: it would make `^` and
+    `$` treat a stray `\r` as a line break, stop `.` from matching it, and make `\r$` match
+    nothing.
   - `\A` and `\z` still anchor to the start and end of the whole buffer, and `\Z` to the end
     before a final line break. Users who want whole-text `^`/`$` can write `(?-m)`.
   - `.` does not match a line break (as in Vim and in Perl without `/s`). Users can opt in
     with `(?s)`.
-  - Test anchors on buffers with LF and CRLF line endings, empty lines, and a missing final
-    newline.
+  - Test anchors on buffers read from LF and CRLF files, with stray `\r` characters, empty
+    lines, and a missing final newline.
 - **Handle matching errors.** `find`, `is_match`, `captures`, and related methods return
   `Result` because backtracking patterns can exceed the backtrack limit. Report these errors
   to the user; never unwrap them.
@@ -625,8 +626,12 @@ deliberate, settled deviation from Vim.
   `backtrack_limit`, so that a pathological pattern fails with an error instead of hanging.
 - **Report compile errors** as user-facing messages that include the pattern and the position
   of the error.
-- **Keep the UI responsive.** Run searches over large buffers off the UI thread (see
-  [§9](#9-async-and-concurrency)) and make them cancellable.
+- **Keep the UI responsive.** Incremental-search previews, match counts, and live grep run off
+  the UI thread and are cancellable (see [§9](#9-async-and-concurrency)). Searches that are part
+  of a command (motions, ranges, `:s`, `:g`) run synchronously in the core over a cached
+  contiguous copy of the buffer; one search costs at most a linear scan plus the backtrack
+  limit, and `:s` and `:g` check for interrupts between lines. `hlsearch` searches only the
+  visible lines.
 
 #### Replacement strings
 
@@ -650,13 +655,13 @@ as written; do not translate Perl replacement syntax.
   invalid or unknown group reference to an empty string. Call
   `Expander::default().check(template, &regex)` first and report any error to the user, so
   that a typo never deletes text.
-- **Check separately for Perl-style replacement constructs.** `Expander::default().check` does
-  **not** reject `$&`, `$+{name}`, or `\$`—because `&` and `+` are not capture-name characters
-  and `\` is literal in `Expander::default()`, it silently treats `$&` and `$+{name}` as
-  literal text and `\$1` as literal `\` followed by group 1. Run a dedicated pre-check on the
-  replacement template to detect Perl-style constructs (`$&`, `$+{name}`, `\$`) and point
-  users to the right form (for example, "use `$0` for the whole match" or "use `$$` for a
-  literal `$`"); users write `$$` whenever they want a literal `$`.
+- **Check separately for Perl-style replacement constructs.** `Expander::default().check`
+  rejects `$&`, `$+{name}`, and a bare `\$`, but only with a generic parse error, and it
+  **accepts** `\$1`, which expands to a literal `\` followed by group 1 (`\` is literal in
+  `Expander::default()`). Run a dedicated pre-check on the replacement template to detect
+  Perl-style constructs (`$&`, `$+{name}`, `\$`) and point users to the right form (for
+  example, "use `$0` for the whole match" or "use `$$` for a literal `$`"); users write `$$`
+  whenever they want a literal `$`.
 - **Keep these differences documented.** The table above is the source of truth. Reproduce it
   in the rustdoc of the substitute implementation and in the user-facing help for `:s`, and
   keep all copies in sync when behavior changes.
@@ -856,7 +861,7 @@ Notes:
       fancy-regex match `Result`s are handled.
 - [ ] Patterns go through the Perl-subset validation in
       [§10.1](#101-regular-expressions); no Vim regex syntax is introduced.
-- [ ] Patterns are built with `multi_line(true)` (and `crlf(true)` for CRLF buffers);
+- [ ] Patterns are built with `multi_line(true)` and `crlf(false)`;
       replacement strings are validated with `Expander::default().check` and checked for
       Perl-style constructs before substituting.
 - [ ] No new dependency outside the core stack without user approval; licenses are AGPL-3.0

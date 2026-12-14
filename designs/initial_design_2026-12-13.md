@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Status** | Draft for review |
-| **Date** | 2026-12-13 |
+| **Status** | Draft, revised after design review |
+| **Date** | 2026-12-13; revised 2026-12-14 (see [Appendix D](#appendix-d-revision-history)) |
 | **Covers** | Version 1.0 of the `via` editor |
 | **Related documents** | [AGENTS.md](../AGENTS.md), [rust-instructions.md](../rust-instructions.md) |
 
@@ -41,6 +41,7 @@
 28. [Appendix A: Default Key Bindings for via Features](#appendix-a-default-key-bindings-for-via-features)
 29. [Appendix B: Example Configuration](#appendix-b-example-configuration)
 30. [Appendix C: References](#appendix-c-references)
+31. [Appendix D: Revision History](#appendix-d-revision-history)
 
 ---
 
@@ -106,13 +107,15 @@ by default.
 - Git: status, change signs, hunk preview/navigation/reset, current-line blame.
 - Remote editing over SSH; devcontainer attach and start.
 - AI agent pane as an ACP client.
-- Crash recovery, atomic saves, external-change detection.
+- Crash recovery with an edit journal, atomic saves, external-change detection.
+- Byte-exact editing of binary files with the `binary` option (`via -b`).
 
 **Deferred beyond 1.0**
 
 | Feature | Notes |
 |---------|-------|
 | Folding | Diff mode collapses unchanged regions without general folding (see [§13](#13-diff-mode)). |
+| Hex editing mode (`AGENTS.md` §2.3) | 1.0 makes binary files safe to edit with the `binary` option ([§5.6](#56-loading-and-saving-files)); the hex view and editing mode build on it in a 1.x release. |
 | Embedded terminal (`:terminal`) | Requires a terminal-emulator component. |
 | Plugin or scripting system | Internal command, event, and service APIs are kept clean so one can be added later. |
 | Git staging and committing | 1.0 shows status and hunks; commits are made from a shell. |
@@ -148,16 +151,16 @@ by default.
 
 ## 2. Decision Summary
 
-**Decided** items were confirmed by the maintainer (in `AGENTS.md` or during design review on
-2026-12-13). **Proposed** items are recommendations made by this document; they stand unless
-changed during review. Items still needing a decision are listed in
+**Decided** items were confirmed by the maintainer (in `AGENTS.md` or during design reviews
+on 2026-12-13 and 2026-12-14). **Proposed** items are recommendations made by this document;
+they stand unless changed during review. Items still needing a decision are listed in
 [§27](#27-open-questions).
 
 | # | Area | Decision | Status |
 |---|------|----------|--------|
 | D1 | Async runtime | `tokio` | Decided |
 | D2 | Terminal UI | `ratatui` with the crossterm backend | Decided |
-| D3 | Regular expressions | `fancy-regex`, Perl-compatible subset only; `^`/`$` match at every line; fancy-regex replacement syntax | Decided |
+| D3 | Regular expressions | `fancy-regex`, Perl-compatible subset only; `^`/`$` match at every line; `crlf(false)` on buffer text (D32); fancy-regex replacement syntax | Decided |
 | D4 | Error types | `thiserror` | Decided |
 | D5 | Module contracts | `contracts` crate (Design by Contract) | Decided |
 | D6 | Platforms | Linux and macOS | Decided |
@@ -179,13 +182,20 @@ changed during review. Items still needing a decision are listed in
 | D22 | Diff algorithm | `imara-diff` (histogram) | Proposed |
 | D23 | Clipboard | `arboard`, with OSC 52 for remote terminal sessions | Proposed |
 | D24 | Where agents run | In the same environment as the project | Proposed |
-| D25 | Agent edits | Applied to buffers (not disk) and reviewed in diff mode | Proposed |
-| D26 | Crash recovery | Recovery files in the state directory, not swap files beside the file | Proposed |
-| D27 | Option defaults | Vim semantics with modernized defaults (as Neovim chose) | Proposed |
+| D25 | Agent edits | Applied to the buffer and saved to disk once permitted; rejecting a turn restores buffer and disk from the pre-turn snapshot | Decided |
+| D26 | Crash recovery | Per-buffer snapshot plus append-only edit journal, outside the edited file's directory | Decided |
+| D27 | Option defaults | Vim semantics with modernized defaults (as Neovim chose), including `mouse=nvi` | Proposed (`mouse=nvi` decided) |
 | D28 | via-specific commands | Capitalized ex commands with subcommands (`:Lsp restart`, `:Git blame`) | Proposed |
-| D29 | Project-local config | Supported, ignored until the user trusts the project | Proposed |
+| D29 | Project trust | One trust decision per project root gates language servers and project config; config approval is tied to the file's content hash | Decided |
 | D30 | `:make` error formats | Regex patterns with named groups instead of Vim's `errorformat` | Proposed |
 | D31 | Crate layout | One library crate plus a thin binary, per `AGENTS.md` §3 | Proposed |
+| D32 | Line endings in memory | LF is the only line break in buffer text; CRLF files get their CRs back on write; a stray `\r` is ordinary text | Decided |
+| D33 | Binary files and hex mode | `binary` option in 1.0; hex editing mode in a 1.x release | Decided |
+| D34 | Contracts in release builds | `contracts/override_log`: violations are logged, so boundaries also fail safely | Decided (`AGENTS.md` §7.1) |
+| D35 | Effect dispatch | The event loop never awaits a service: `watch` channels for latest-wins work, `try_send` with overflow policies for ordered streams | Proposed |
+| D36 | Search execution | Searches that are part of a command run synchronously in the core; previews and counts run in background workers | Proposed |
+| D37 | Stable hashing | BLAKE3 (`blake3` crate) for content fingerprints and persistent file names | Proposed |
+| D38 | Sensitive paths | A skip list (temporary and shared-memory directories) for undo files and history; recovery data for those paths stays in the runtime directory | Proposed |
 
 ---
 
@@ -211,7 +221,8 @@ changed during review. Items still needing a decision are listed in
 | **Files** | |
 | FR-FI-1 | Open, edit, and save UTF-8 and other encodings; preserve line endings, BOM, and final newline. |
 | FR-FI-2 | Atomic saves that preserve permissions; detect external changes and write conflicts. |
-| FR-FI-3 | Crash recovery for every modified buffer. |
+| FR-FI-3 | Crash recovery for every modified buffer, backed by an edit journal. |
+| FR-FI-4 | Byte-exact editing of binary files (`binary` option). |
 | **Layout** | |
 | FR-LA-1 | Horizontal and vertical splits, tab pages, buffer list, alternate file. |
 | FR-LA-2 | Status line, tab line, command line, message history. |
@@ -231,7 +242,7 @@ changed during review. Items still needing a decision are listed in
 | FR-EN-2 | Attach to running devcontainers; start devcontainers via the `devcontainer` CLI. |
 | **AI agents** | |
 | FR-AI-1 | Chat with ACP agents in a side pane; preset configurations for Google Antigravity and Claude. |
-| FR-AI-2 | Agents read buffers (including unsaved changes), propose edits reviewed in diff mode, and run commands only with permission. |
+| FR-AI-2 | Agents read buffers (including unsaved changes); their edits are saved once permitted, can be reviewed in diff mode, and can be rejected, restoring buffer and disk; commands run only with permission. |
 | **Persistence** | |
 | FR-PS-1 | Persist undo history, registers, marks, last cursor positions, command and search history, and recent files. |
 
@@ -243,8 +254,8 @@ changed during review. Items still needing a decision are listed in
 | NFR-2 | Startup | First frame within 100 ms when opening a local file of 10,000 lines (no LSP wait). |
 | NFR-3 | Large files | Open a 100 MiB local file within 2 seconds and remain editable; highlighting degrades gracefully. |
 | NFR-4 | Memory | Base memory under 50 MiB; per-buffer overhead roughly proportional to text size (rope plus undo). |
-| NFR-5 | Reliability | No user data loss on crash, kill, terminal loss (SIGHUP), or network loss. |
-| NFR-6 | Round trip | Opening and saving an unmodified file produces byte-identical output (subject to `fixendofline`, see [§5.6](#56-loading-and-saving-files)). |
+| NFR-5 | Reliability | No loss of committed edits on panic, SIGTERM, SIGHUP, terminal loss, or network loss. On SIGKILL, at most the edits of the last few milliseconds not yet handed to the journal writer; on power loss or an OS crash, at most the edits since the last journal `fsync` (default 1 second). |
+| NFR-6 | Round trip | Opening and saving an unmodified file produces byte-identical output (subject to `fixendofline`, which the `binary` option turns off; see [§5.6](#56-loading-and-saving-files)). |
 | NFR-7 | Security | See [§21](#21-security-model). |
 | NFR-8 | Portability | Linux (x86-64, aarch64) and macOS (aarch64, x86-64) hosts; POSIX remote hosts. |
 | NFR-9 | Terminals | Works in any terminal with 16 colors; uses true color, Kitty keyboard protocol, and focus events when available. |
@@ -356,13 +367,22 @@ pub enum Effect {
 
 The loop:
 
-1. Waits with `tokio::select!` on terminal input (crossterm `EventStream`), the service
-   message channel, timers, and signals.
-2. Drains every event that is already available (so a burst of keys or messages is handled as
-   one batch).
+1. Waits with `tokio::select!` on the terminal input channel (fed by the input task below),
+   the service message channel, timers, and signals.
+2. Drains the events that are already available, within a time budget, so a burst of keys or
+   messages is handled as one batch without starving terminal input.
 3. Feeds each event to the core, which mutates `Editor` and returns a list of `Effect`s.
-4. Dispatches effects to services over bounded channels.
-5. Renders one frame if anything visible changed.
+4. Dispatches the effects without ever waiting on a service
+   ([§4.7](#47-dispatch-and-backpressure)).
+5. Publishes snapshots of modified buffers to the recovery registry
+   ([§5.7](#57-crash-recovery)).
+6. Renders one frame if anything visible changed.
+
+**Terminal input task.** A dedicated task owns crossterm's `EventStream` and forwards
+terminal events to the loop. When it reads `<C-c>`, it also sets a shared interrupt flag
+immediately, so a long-running command can stop before the loop sees the event
+([§4.8](#48-long-running-commands-and-interrupts)). Before via hands the terminal to another
+program, the loop stops this task ([§8.5](#85-terminal-features)).
 
 ```mermaid
 sequenceDiagram
@@ -398,7 +418,7 @@ sequenceDiagram
 
 | Module | Layer | Responsibility |
 |--------|-------|----------------|
-| `app` | app | Event loop, effect dispatch, startup, shutdown, signal handling |
+| `app` | app | Event loop, effect dispatch, terminal input task, recovery registry, startup, shutdown, signal handling |
 | `core::text` | core | Rope wrapper, coordinate newtypes, edits, transactions, change sets |
 | `core::undo` | core | Undo tree and its serialization model |
 | `core::marks` | core | Marks, jump list, change list, position mapping through edits |
@@ -412,7 +432,7 @@ sequenceDiagram
 | `core::quickfix` | core | Quickfix and location list models |
 | `core::diff` | core | Diff model and diff-mode navigation |
 | `env` | services | `Environment` trait; local, SSH, and container implementations; paths and locations |
-| `files` | services | Loading, decoding, encoding, saving, external change detection, recovery files |
+| `files` | services | Loading, decoding, encoding, saving, external change detection, recovery snapshots and edit journals |
 | `syntax` | services | Language registry, tree-sitter worker, highlight queries |
 | `lsp` | services | Language server lifecycle, document sync, requests |
 | `git` | services | Repository detection, status, hunks, blame |
@@ -434,9 +454,9 @@ sequenceDiagram
 2. Initialize logging ([§19](#19-logging-and-diagnostics)).
 3. Load configuration. Errors do not abort startup: via starts with defaults for the invalid
    parts and shows the errors after the first frame.
-4. Install via's panic hook (writes recovery files and a crash log), then call
-   `ratatui::try_init()`, which adds its own hook that restores the terminal
-   (`AGENTS.md` §8.4).
+4. Install via's panic hook, which writes final recovery snapshots from the recovery
+   registry ([§5.7](#57-crash-recovery)) and a crash log, then call `ratatui::try_init()`,
+   which adds its own hook that restores the terminal (`AGENTS.md` §8.4).
 5. Start services lazily: open the requested files, draw the first frame, then start Git
    status, language servers, and other services in the background.
 
@@ -444,11 +464,47 @@ sequenceDiagram
 
 - `:q` refuses to quit with unsaved changes (Vim's E37/E162); `:q!` and `:qa!` discard them.
 - On exit, via sends LSP `shutdown`/`exit` (bounded wait), stops agent processes, flushes
-  persistent state, removes recovery files of saved buffers, and restores the terminal.
-- On SIGTERM or SIGHUP, via writes recovery files for all modified buffers before exiting
-  (Vim preserves swap files on SIGHUP).
-- `<C-z>` suspends: restore the terminal, stop the process with SIGTSTP (via the `nix` crate's
-  safe `raise`), and re-initialize the terminal on SIGCONT.
+  persistent state, removes the recovery data of saved buffers, and restores the terminal.
+- On SIGTERM or SIGHUP, via flushes the edit journals and writes recovery snapshots for all
+  modified buffers before exiting (Vim preserves swap files on SIGHUP). The signal task does
+  this from the recovery registry if the event loop is busy.
+- `<C-z>` suspends: hand the terminal over as in [§8.5](#85-terminal-features), stop the
+  process with SIGTSTP (via the `nix` crate's safe `raise`), and take the terminal back on
+  SIGCONT.
+
+### 4.7 Dispatch and backpressure
+
+The event loop never waits on a service (D35). If it awaited space in a full channel while
+that service was waiting to send a message back to the loop, both would stop, and the UI with
+them.
+
+| Kind of work | Channel | When the service falls behind |
+|--------------|---------|-------------------------------|
+| Latest-wins work: syntax reparse, incremental-search preview, match counting, Git hunk diff, diff-mode recompute, picker query | `tokio::sync::watch`, one slot per worker or buffer | Older requests are overwritten; only the newest is processed. |
+| Ordered notifications: LSP `didOpen`/`didChange`/`didClose`, journal records | Bounded `mpsc`, sent with `try_send` | LSP: queued incremental changes are dropped and the document is marked for a full-text `didChange` once the queue drains. Journal: the buffer is marked for a fresh snapshot ([§5.7](#57-crash-recovery)). |
+| User-initiated requests: hover, completion, rename, agent prompts, jobs | Bounded `mpsc`, sent with `try_send` | The command fails with a "busy" message; nothing blocks. |
+
+Services send their results back over one bounded channel and may wait on it, because the
+loop always drains it. The loop handles a budgeted number of service messages per iteration so
+that terminal input stays responsive.
+
+### 4.8 Long-running commands and interrupts
+
+Some commands can run for a long time inside the synchronous core: macros with large counts
+(`1000@q`), `:g` and `:normal` over many lines, `:s` over a large range, and searches in very
+large buffers.
+
+- **Replayed input is time-sliced.** Keys from macros, `:normal`, counted dot repeats, and
+  mappings are queued as typeahead. The core consumes typeahead in slices limited by a time
+  budget (default 8 ms) and returns to the loop between slices, so the loop can render progress
+  and read input.
+- **Interrupts.** `<C-c>` sets the shared interrupt flag
+  ([§4.3](#43-event-loop-and-state-ownership)). The core checks it between typeahead keys and
+  between lines or matches inside `:g`, `:s`, `:normal`, and `:sort`. On interrupt, pending
+  typeahead is discarded and the command stops with "Interrupted", keeping the changes made so
+  far as one undo step, as Vim does.
+- **Single searches** cannot be interrupted inside the regex engine; their cost is bounded by
+  one linear scan plus the backtrack limit ([§7.4](#74-search)).
 
 ---
 
@@ -518,6 +574,9 @@ Mixing coordinate systems is a classic source of editor bugs, so each has its ow
 
 Rules:
 
+- The rope's only line break is `\n` (D32; see [§5.6](#56-loading-and-saving-files)).
+- Every `ByteIdx` stored in a cursor, mark, range, or edit lies on a UTF-8 character boundary
+  of the text it refers to.
 - Cursors and marks always sit on grapheme-cluster boundaries (`unicode-segmentation`).
   Motions move by grapheme cluster where Vim moves by character.
 - Display widths come from `unicode-width`; tabs expand to `tabstop`; control characters
@@ -564,23 +623,41 @@ use contracts::*;
 impl Buffer {
     /// Applies `transaction` and returns the resulting change set.
     ///
+    /// # Errors
+    ///
+    /// Returns [`TextError::MalformedTransaction`] if the edits are unsorted, overlap,
+    /// fall outside the buffer, or split a UTF-8 character. The buffer is left unchanged.
+    ///
     /// # Panics
     ///
-    /// Panics if the edits are unsorted, overlap, or fall outside the buffer
-    /// (contract violation).
+    /// Panics in debug and test builds if the precondition is violated (contract
+    /// violation); release builds log the violation and return the error instead.
     #[requires(
-        transaction.is_well_formed(self.len_bytes()),
-        "edits are sorted, disjoint, and in bounds"
+        transaction.is_well_formed(&self.text),
+        "edits are sorted, disjoint, in bounds, and on character boundaries"
     )]
     #[ensures(
-        self.revision > old(self.revision),
+        ret.is_ok() -> self.revision > old(self.revision),
         "every applied transaction advances the revision"
     )]
-    pub fn apply(&mut self, transaction: Transaction) -> ChangeSet {
+    pub fn apply(&mut self, transaction: Transaction) -> Result<ChangeSet, TextError> {
+        if !transaction.is_well_formed(&self.text) {
+            return Err(TextError::MalformedTransaction);
+        }
         // ...
     }
 }
 ```
+
+`Transaction::is_well_formed` checks that the edits are sorted and disjoint, that every range
+lies within the text, and that every range endpoint is a UTF-8 character boundary of the rope.
+
+**Release-resilient boundaries** (D34). Release builds log contract violations instead of
+panicking (`AGENTS.md` §7.1), so execution continues past a violated precondition. A function
+whose violated precondition would otherwise panic inside a dependency (such as out-of-range
+indexing in `ropey`) or corrupt data repeats the check in its body and fails safely, as `apply`
+does above. This applies only to cheap checks; expensive checks stay in `debug_*` and `test_*`
+contracts.
 
 A transaction that comes from outside the core (an LSP workspace edit, an agent write) is
 validated and converted to a `Transaction` first; invalid input becomes an error, never a
@@ -601,9 +678,12 @@ contract violation (`AGENTS.md` §7.1).
 - `undolevels` (default 1000) limits history size.
 
 **Persistent undo** (D17): when a file is written, its undo tree is saved to the state
-directory ([§18](#18-persistent-state)) together with a hash of the written content. When the
-file is read and the hash matches, the tree is restored; otherwise it is discarded with a
-message, as Vim does. `undofile` defaults to on (a deliberate change from Vim's default).
+directory ([§18](#18-persistent-state)) together with a BLAKE3 hash of the written content
+(D37). When the file is read and the hash matches, the tree is restored; otherwise it is
+discarded with a message, as Vim does. `undofile` defaults to on (a deliberate change from
+Vim's default), except for files on the persistence skip list ([§18](#18-persistent-state)),
+which may hold secrets. Undo files start with a magic number and a format version, so the
+format can change later without losing users' history.
 
 ### 5.5 Marks, jump list, change list
 
@@ -635,17 +715,30 @@ File I/O runs in the `files` service through the buffer's environment
    direct byte-to-character conversion.
 4. `:e ++enc={name}` reads with any encoding supported by `encoding_rs`.
 
-**Line endings** follow Vim's `fileformats=unix,dos`: if every line ends with CRLF the buffer
-uses `fileformat=dos` and stores LF only; otherwise it uses `unix` and any CR characters stay in
-the text (shown as `^M`). `endofline` records whether the file ended with a newline;
+**Line endings** (D32) follow Vim's model. The rope's only line break is `\n`. With
+`fileformats=unix,dos`, a file in which every line ends with CRLF gets `fileformat=dos`: its
+CRs are removed when reading and restored when writing. Otherwise the buffer uses `unix`, and
+any `\r` characters are ordinary text (shown as `^M`) that patterns match with `\r`. Because
+no line break in memory is ever `\r\n`, regular expressions always use `crlf(false)`
+([§7.4](#74-search)). `endofline` records whether the file ended with a newline;
 `fixendofline` (default on, as in Vim) adds one on write.
 
-**Large files** are read in the background in chunks into a `RopeBuilder`; the window shows a
-progress indicator meanwhile.
+**Binary files** (D33). The buffer-local `binary` option (`via -b`, `:set binary`) makes
+editing byte-exact, as in Vim: the file is read as ISO-8859-1, line-ending detection is skipped
+(`fileformat=unix`), and `fixendofline`, `expandtab`, and `textwidth` are turned off. Unlike
+Vim, via also sets `binary` automatically when the first 8 KiB of a file contain a NUL byte,
+and says so in a message, so saving such a file never adds a newline. The hex editing mode
+listed in `AGENTS.md` §2.3 builds on this option in a 1.x release.
+
+**Large files** are read in the background as a stream of chunks
+([§10.1](#101-the-environment-abstraction)) into a `RopeBuilder`, with a progress indicator in
+the window. UTF-8 validation runs incrementally across chunks; if invalid UTF-8 appears after
+the start, reading restarts with the ISO-8859-1 fallback.
 
 **Saving** (`AGENTS.md` §11, "Write files safely"):
 
-1. Encode the snapshot with the buffer's encoding, BOM, and line endings.
+1. Encode the snapshot with the buffer's encoding, BOM, and line endings, chunk by chunk
+   from the rope, and stream it to the environment without building one contiguous copy.
 2. Write to a temporary file in the same directory, `fsync` it, apply the original file's
    permissions (and owner where permitted), and rename it over the original.
 3. If the file has multiple hard links, or the directory is not writable, write in place
@@ -656,7 +749,7 @@ progress indicator meanwhile.
    atomically.
 
 **External changes** are detected by comparing the stored fingerprint (size, modification time,
-and a content hash for files under a size limit) with the file on disk:
+and a BLAKE3 content hash for files under a size limit) with the file on disk:
 
 - before every write: if the file changed since it was read, the write fails with Vim's
   warning, and `:w!` overrides it;
@@ -666,22 +759,40 @@ and a content hash for files under a size limit) with the file on disk:
 
 ### 5.7 Crash recovery
 
-`via` writes a recovery file for each modified buffer (D26):
+`via` keeps recovery data for every modified buffer (D26): a snapshot plus an append-only
+journal of the edits made since the snapshot.
 
-- **Where:** `$XDG_STATE_HOME/via/recovery/` (also for remote buffers, which are recovered
-  locally), with file mode 0600. Vim puts swap files next to the edited file; via keeps
-  repositories and remote hosts clean instead.
-- **What:** the buffer's location, the fingerprint of the file as read, the text snapshot, and
-  the owning process ID and host name.
-- **When:** after `updatetime` milliseconds of idle time (default 4000) or every `updatecount`
-  changes (default 200), as in Vim. Writing happens in the background from a snapshot.
+- **Where:** `$XDG_STATE_HOME/via/recovery/<id>/`, with mode 0700 for directories and 0600 for
+  files, also for remote buffers (which are recovered locally). Vim puts swap files next to the
+  edited file; via keeps repositories and remote hosts clean instead. Paths on the persistence
+  skip list ([§18](#18-persistent-state)) keep their recovery data in
+  `$XDG_RUNTIME_DIR/via/recovery/` instead, which is private to the user and cleared on
+  reboot, so secrets edited in `/tmp` or `/dev/shm` never reach persistent storage. Where no
+  runtime directory exists (macOS), recovery is off for those paths.
+- **Snapshot:** the buffer's location, the fingerprint of the file as read, the full text at
+  the start of the journal, and the owning process ID and host name.
+- **Journal:** after each committed batch of transactions, the core emits one journal record
+  per transaction (sequence number, edits, checksum) to the journal writer. The writer appends
+  records with `write(2)` immediately and calls `fsync` after one second of idle time
+  (`files.journal_sync_ms`, default 1000). A killed process therefore loses at most the
+  records not yet handed to the writer (milliseconds); power loss loses at most the time since
+  the last `fsync`.
+- **Compaction:** when a journal grows past a size limit, or after an overflow
+  ([§4.7](#47-dispatch-and-backpressure)), the writer writes a new snapshot from a rope clone
+  (atomically) and starts a new journal.
+- **Recovery registry:** after every event batch, the loop publishes an O(1) snapshot clone
+  and the journal sequence number of each modified buffer into a `RecoveryRegistry`
+  (`Arc<std::sync::Mutex<...>>`, locked only for the publish itself). The panic hook and the
+  signal task cannot reach the `Editor` on the main task; they call `try_lock` on the
+  registry (recovering the data from a poisoned lock) and write final snapshots from it.
 - **Removal:** on save, on discarding changes, and on clean exit.
-- **On open:** if a recovery file exists for the location:
+- **On open:** if recovery data exists for the location:
   - and its owner process is alive, via reports that the file is being edited by another `via`
     instance and offers: open read-only, edit anyway, or quit;
-  - otherwise via offers: recover, show the differences in diff mode, delete the recovery file,
-    or open the file without recovering.
-- `:recover` and `via -r` list and restore recovery files.
+  - otherwise via replays the journal onto the snapshot, stopping at the first record with a
+    bad checksum, and offers: recover, show the differences in diff mode, delete the recovery
+    data, or open the file without recovering.
+- `:recover` and `via -r` list and restore recovery data.
 
 ---
 
@@ -823,6 +934,14 @@ completion), `<C-x><C-o>` (LSP completion), `<C-x><C-f>` (file names), `<C-g>u`,
 **Visual mode:** `o` `O` `gv` `I` `A` (block), `c` `s` `r` `J` `u` `U` `~` `>` `<` `p`, `$`
 in block mode, and `:` (inserts `'<,'>`).
 
+**Blockwise edits across tabs and wide characters.** Block selections are defined in
+display columns, so a block edge can fall inside a tab or a double-width character. Blockwise
+`I`, `A`, `c`, `d`, `r`, `<`, and `>` follow Vim's behavior for these cases (`:help v_b_I`,
+`:help v_b_A`, `:help blockwise-operators`): a tab that straddles an edge is split into
+spaces, and text is padded with spaces where needed. No edit ever splits a multi-byte
+character, and every such case is covered by Vim differential tests
+([§23](#23-testing-strategy)).
+
 ### 6.5 Registers and clipboard
 
 | Register | Meaning |
@@ -841,7 +960,17 @@ Each register stores text plus a type (characterwise, linewise, blockwise with w
 **Clipboard** (D23): `+` and `*` use `arboard` (X11, Wayland, macOS). When via runs inside an
 SSH session (detected through `SSH_TTY`) or no clipboard is reachable, writes to `+`/`*` use
 the OSC 52 terminal escape sequence, so the text lands on the user's local clipboard; reads fall
-back to the last text written. The `clipboard` option (`unnamed`, `unnamedplus`) works as in
+back to the last text written.
+
+OSC 52 output follows the terminal-output rule in `AGENTS.md` §8.4: `core::registers` only
+records the request; the UI layer queues the escape sequence and writes it through the ratatui
+backend between frames. Payloads larger than a configurable limit (default 100,000 bytes after
+base64 encoding, because many terminals and multiplexers drop larger ones) are not sent, and a
+message says so. Inside tmux (`TMUX` set), via sends the plain sequence, which tmux forwards
+when its `set-clipboard` option is `on`; configuration can instead wrap it in tmux's DCS
+passthrough for setups that use `allow-passthrough`.
+
+The `clipboard` option (`unnamed`, `unnamedplus`) works as in
 Vim. The `=` expression register is not available, because via has no expression language.
 
 ### 6.6 Repeat and macros
@@ -868,6 +997,7 @@ compatibility (D27):
 | `autoindent` | on | |
 | `autoread` | on | |
 | `backspace` | `indent,eol,start` | |
+| `binary` | off | Set automatically for files containing NUL bytes ([§5.6](#56-loading-and-saving-files)) |
 | `clipboard` | empty | |
 | `cursorline` | off | |
 | `diffopt` | `internal,filler,closeoff,algorithm:histogram` | |
@@ -879,7 +1009,7 @@ compatibility (D27):
 | `laststatus` | 2 | |
 | `list`, `listchars` | off, `tab:> ,trail:-,nbsp:+` | |
 | `modeline` | off | Security ([§21](#21-security-model)) |
-| `mouse` | `nvi` | See [§27](#27-open-questions) |
+| `mouse` | `nvi` | Decided |
 | `number`, `relativenumber` | off, off | |
 | `scrolloff`, `sidescrolloff` | 5, 0 | |
 | `shiftround` | off | |
@@ -888,7 +1018,7 @@ compatibility (D27):
 | `splitbelow`, `splitright` | off, off | |
 | `textwidth` | 0 | |
 | `timeoutlen`, `ttimeoutlen` | 1000, 50 | |
-| `undofile`, `undolevels` | on, 1000 | |
+| `undofile`, `undolevels` | on, 1000 | Except for paths on the persistence skip list ([§18](#18-persistent-state)) |
 | `updatetime`, `updatecount` | 4000, 200 | |
 | `wildmenu` | on | |
 | `wrap`, `wrapscan` | on, on | |
@@ -902,8 +1032,9 @@ compatibility (D27):
 | `:s` replacement strings | `\1`, `&`, `~`, `\n` | fancy-regex `Expander` syntax (`$1`, `${name}`, `$0`, `$$`); validated before use |
 | Configuration | vimrc / Vimscript | TOML ([§17](#17-configuration)) |
 | Expressions | Vimscript (`:let`, `<C-r>=`, `=` register) | Not available |
-| Swap files | Next to the edited file | Recovery files in the state directory |
-| `undofile` | Off by default | On by default |
+| Swap files | Next to the edited file | Snapshot plus edit journal in the state directory ([§5.7](#57-crash-recovery)) |
+| `undofile` | Off by default | On by default, except for temporary and shared-memory paths |
+| `binary` | Set only with `-b` or `:set binary` | Also set automatically for files containing NUL bytes |
 | Modelines | On (restricted) | Off by default |
 | `K` and `gd` | `keywordprg` and local declaration search | LSP hover and definition when a server is attached; Vim behavior otherwise |
 | `errorformat` | Scanf-like format strings | Regex patterns with named groups ([§15](#15-quickfix-grep-and-make)) |
@@ -968,20 +1099,34 @@ Patterns follow `AGENTS.md` §10.1. The pipeline:
 
 1. **Validate** the pattern against the Perl-compatible subset; reject constructs whose meaning
    differs from Perl or that are not Perl syntax.
-2. **Build** with `RegexBuilder`: `multi_line(true)`, `crlf(true)`, a `backtrack_limit`, and
-   case-insensitivity from `ignorecase`/`smartcase` (smartcase: an uppercase letter in the
-   pattern makes it case-sensitive). `(?i)` and `(?-i)` override per pattern.
+2. **Build** with `RegexBuilder`: `multi_line(true)`, `crlf(false)` (buffer text is LF-only,
+   D32), a `backtrack_limit`, and case-insensitivity from `ignorecase`/`smartcase`
+   (smartcase: an uppercase letter in the pattern makes it case-sensitive). `(?i)` and `(?-i)`
+   override per pattern.
 3. **Cache** compiled patterns by text and flags.
 
-**Execution.** fancy-regex searches contiguous text (`str` or bytes), but buffers are ropes.
-The search worker therefore materializes a contiguous `String` copy of the snapshot, cached per
-buffer revision and dropped when idle. Memory cost is about one extra copy of each searched
-buffer. Buffers under 1 MiB are searched synchronously so `n` is instantaneous; larger buffers
-are searched in the background with a status-line indicator, cancellation, and `wrapscan`.
+**Execution** (D36). fancy-regex searches contiguous text (`str` or bytes), but buffers are
+ropes. Each buffer therefore has a search text cache: a contiguous `String` copy of its text,
+built lazily at the first search after a change, reused until the next change, and dropped
+when idle. The memory cost is one extra copy of each recently searched buffer. Building it is a
+memory copy that took about 60 ms for a 100 MiB buffer in a measurement on the development
+container, so the first search after an edit in a very large buffer can exceed the 16 ms frame
+budget of NFR-1. That is acceptable for an explicit search command; if measurements show it
+matters, the cache can be updated incrementally from change sets instead of rebuilt.
 
-**Search offsets** (`/pat/e+1`, `/pat/;/next/`) are supported. **Incremental search** runs on
-each keystroke in the background ("latest wins"); **hlsearch** highlights matches in the visible
-lines, with the searched window extended so that matches crossing its edges are found.
+- **Searches inside commands run synchronously in the core:** `/`, `?`, `n`, `N`, `*`, and `#`
+  as motions and after operators (`d/foo<CR>`, `c3n`), pattern addresses in ranges
+  (`:/start/,/end/d`), `:s`, `:g`, `:sort /pattern/`, and all of these inside macros. Each
+  command therefore completes within one call, without continuation state in `core::edit` or
+  `core::ex`. The cost is bounded by one linear scan of the cache plus the backtrack limit;
+  `:s` and `:g` check for interrupts between lines
+  ([§4.8](#48-long-running-commands-and-interrupts)).
+- **Previews and counts run in background workers** with latest-wins cancellation:
+  incremental-search previews, the match count shown as `[3/120]`, and live grep.
+- **`hlsearch`** highlights only visible lines. It searches a slice made of the visible lines
+  plus a margin (extended to end at a line break), never a copy of the whole buffer.
+
+**Search offsets** (`/pat/e+1`, `/pat/;/next/`) are supported.
 
 Matching errors (backtrack limit exceeded) and compile errors are reported as messages with the
 pattern and position; they never panic.
@@ -990,8 +1135,12 @@ pattern and position; they never panic.
 
 - `:[range]s/{pattern}/{replacement}/[flags]` with flags `g`, `c`, `i`, `I`, `n`, `e`, `&`,
   and the `gdefault` option. `:&`, `:&&`, `&`, and `g&` repeat substitutions.
-- Replacement strings use fancy-regex's `Expander` syntax and are checked with
-  `Expander::check` before any change is made, with hints for Perl forms (`AGENTS.md` §10.1).
+- Replacement strings use fancy-regex's `Expander` syntax (`AGENTS.md` §10.1). Before any
+  change is made, a pre-check rejects Perl-style forms with a hint (`$&` becomes `$0`,
+  `$+{name}` becomes `${name}`, `\$` becomes `$$`). The pre-check matters most for `\$1`,
+  which `Expander::default().check` accepts and would expand to a literal `\` followed by
+  group 1. Then `Expander::default().check(template, &regex)` rejects references to unknown
+  groups.
 - Because patterns can span lines, a substitution runs over the contiguous text of the range.
   Without `g`, only the first match starting on each line is replaced, matching Vim.
 - **Confirm mode** (`c`) highlights each match and asks `y/n/a/q/l/<C-e>/<C-y>`.
@@ -1005,7 +1154,8 @@ pattern and position; they never panic.
 
 - The `shell` option defaults to `$SHELL` in the buffer's environment (falling back to
   `/bin/sh`).
-- `:!{cmd}` and `:sh` suspend the TUI and run with the real terminal, as Vim does. In a
+- `:!{cmd}` and `:sh` hand the terminal to the command ([§8.5](#85-terminal-features)), as
+  Vim does. In a
   remote environment, they run through an interactive SSH session (`ssh -t` over the
   multiplexed connection) or `docker exec -it`.
 - `:{range}!{filter}`, `:r !{cmd}`, and `:w !{cmd}` run without a terminal, with captured
@@ -1113,11 +1263,21 @@ at most once per frame interval.
 | Alternate screen, raw mode | Full-screen UI; restored on exit, suspend, crash |
 | Bracketed paste | Paste as one undoable insert |
 | Focus events | Trigger external-change checks (`checktime`) |
-| Mouse | Click to place the cursor or focus a window, drag to select or resize, wheel to scroll (`mouse` option) |
+| Mouse | Click to place the cursor or focus a window, drag to select or resize, wheel to scroll (`mouse`, default `nvi`; Shift+drag keeps terminal-native selection) |
 | Kitty keyboard protocol | Distinguish ambiguous key combinations when supported |
 | Cursor shape | Per-mode shapes |
 | Terminal title | `title` option |
 | OSC 52 | Clipboard over SSH |
+
+**Handing the terminal to another program** (`:!`, `:sh`, interactive SSH or
+`docker exec -it` sessions, agent authentication that needs the terminal, and `<C-z>`):
+
+1. Stop the terminal input task, which drops crossterm's `EventStream`. Its background thread
+   would otherwise keep reading the terminal and steal the child's input.
+2. Restore the terminal (`ratatui::restore()`).
+3. Run the child with the real terminal, or stop the process for `<C-z>`.
+4. Re-initialize the terminal, discard input buffered while the child ran, restart the input
+   task, and redraw the whole screen.
 
 ---
 
@@ -1153,6 +1313,8 @@ extensions > shebang line > plain text. Modelines are not used for detection by 
   caches the spans per window and revision.
 - **Injections** (code fences in Markdown, `<script>` in HTML) are parsed as additional layers
   for configured language pairs.
+- **Native code:** grammar crates compile C (and some C++) sources at build time, so
+  building via requires a C toolchain ([§24.2](#242-dependencies)).
 
 ### 9.3 Safeguards
 
@@ -1184,15 +1346,16 @@ pub trait Environment: Send + Sync + std::fmt::Debug {
     /// The identifier used in locations and the status line.
     fn id(&self) -> &EnvId;
 
-    /// Reads a whole file.
+    /// Opens a file for reading as a stream of chunks.
     ///
     /// # Errors
     ///
-    /// Returns [`EnvError`] if the file cannot be read or the connection fails.
-    fn read_file<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<Bytes, EnvError>>;
+    /// Returns [`EnvError`] if the file cannot be opened or the connection fails.
+    fn read_stream<'a>(&'a self, path: &'a EnvPath)
+        -> BoxFuture<'a, Result<ByteStream, EnvError>>;
 
-    /// Writes a file atomically, preserving permissions (see §5.6).
-    fn write_file<'a>(&'a self, path: &'a EnvPath, data: Bytes, options: WriteOptions)
+    /// Writes a file atomically from a stream of chunks, preserving permissions (see §5.6).
+    fn write_stream<'a>(&'a self, path: &'a EnvPath, data: ByteStream, options: WriteOptions)
         -> BoxFuture<'a, Result<FileStat, EnvError>>;
 
     fn stat<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<FileStat, EnvError>>;
@@ -1216,6 +1379,13 @@ pub trait Environment: Send + Sync + std::fmt::Debug {
   [§26](#26-risks)).
 - `CommandSpec` holds a program, arguments, working directory, environment variables, and
   stdio configuration. There is no shell string.
+- `ByteStream` is a boxed stream of `bytes::Bytes` chunks, so large files are loaded and saved
+  without one contiguous allocation and with progress reporting. Small reads (configuration,
+  ignore files) use a `read_to_end` helper built on `read_stream`.
+- Following `AGENTS.md` §7.2, the async trait carries no `#[contract_trait]`. Callers use
+  environments through an `EnvHandle` facade whose boundary methods hold the contracts (for
+  example, that every path is absolute), and every implementation passes a shared conformance
+  test suite.
 - An `EnvRegistry` in the `app` layer creates environments on demand, shares them between
   buffers, and disconnects idle remote environments after a timeout.
 
@@ -1247,7 +1417,7 @@ in that environment.
 | Processes | Commands run over the multiplexed connection. The `openssh` crate escapes each argument for the remote shell; via never concatenates remote command strings. |
 | Change detection | No remote file watching. Checks run on focus, on buffer entry, before writes, and on a slow timer for visible buffers. |
 | Latency | Every operation is asynchronous with progress shown in the status line; directories in the file tree load lazily; the fuzzy finder streams results. |
-| Disconnects | The environment is marked disconnected; buffers keep their text (modified buffers are already in recovery files). Operations reconnect with backoff; `:Remote reconnect` forces it. |
+| Disconnects | The environment is marked disconnected; buffers keep their text (modified buffers are already in their recovery journals). Operations reconnect with backoff; `:Remote reconnect` forces it. |
 | Remote tools | Language servers, `git`, grep and make jobs, and ACP agents run on the remote host. |
 
 ### 10.4 Devcontainer environment
@@ -1259,8 +1429,16 @@ in that environment.
 | Attaching | `:Container attach` lists running containers (devcontainers are recognized by the labels the CLI sets, such as `devcontainer.local_folder`) and opens a tab inside the chosen one. |
 | Engine | The `docker` CLI by default; `podman` configurable. Using the CLI respects the user's engine configuration and contexts. |
 | Processes | `docker exec -i [-u <user>] [-w <dir>] [-e K=V] <container> <argv...>`; arguments are passed directly, without a shell. |
-| Files | If a path lies under a bind mount (from `docker inspect`), via maps it to the host path and uses local file access, including watching. Other paths use a fixed set of POSIX utilities through `exec`, passing paths as positional parameters (for example `sh -c 'cat > "$1"' sh <path>`), never interpolated into script text. |
+| Files | Inside a bind mount (from `docker inspect`), via reads through the host path, which is fast and supports watching. It writes through the host path only when the file's host owner is the current user and the directory is writable on the host; otherwise (for example with rootless engines, or a `remoteUser` whose ID differs) it writes inside the container as the remote user, so ownership and permissions stay correct. Paths outside bind mounts use `exec` with POSIX tools (see below), passing paths as positional parameters (for example `sh -c 'cat > "$1"' sh <path>`), never interpolated into script text. |
 | Path translation | Paths inside the container are the canonical paths for language servers, Git, and agents; host paths are used only for local I/O shortcuts. |
+
+**Container requirements.** Bind-mounted paths need nothing in the container beyond what the
+tools themselves (language servers, `git`) need. Paths outside bind mounts need a POSIX `sh`
+and the utilities `cat`, `ls`, `mkdir`, `mv`, `rm`, `chmod`, and `test`, used only with
+POSIX options, so BusyBox and Alpine images work. via avoids `stat`, whose options differ
+between GNU and BusyBox: sizes come from `ls -ln`, and change detection for these paths
+compares BLAKE3 content hashes. Images without a shell (distroless) support bind-mounted
+paths only; other paths fail with a clear error.
 
 ### 10.5 Process execution rules
 
@@ -1288,6 +1466,9 @@ in that environment.
 - **Restart:** a crashed server restarts with exponential backoff up to a limit;
   `:Lsp info`, `:Lsp restart`, `:Lsp stop`, and `:Lsp log` manage servers.
 - **Shutdown** sends `shutdown` and `exit`, then kills the process after a timeout.
+- **Trust:** via starts no language servers in a project root the user has not trusted
+  ([§17.1](#171-files-and-precedence), D29), because servers can run project code (for
+  example, rust-analyzer runs build scripts and procedural macros).
 
 ### 11.2 Transport and types
 
@@ -1308,6 +1489,8 @@ in that environment.
   order, with the buffer revision as the document version; `didSave` (with text if the server
   asks); `didClose`.
 - Servers that only support full synchronization receive the full text, debounced.
+- If the queue to a server is full, queued incremental changes are dropped and the next
+  `didChange` sends the full text ([§4.7](#47-dispatch-and-backpressure)).
 - Every request records the (buffer, revision) it was made for; responses for older revisions
   are dropped or mapped forward.
 
@@ -1399,9 +1582,9 @@ Staging, committing, and history views are deferred (D15).
   changes between buffers.
 - **Updating:** diffs recompute in the background after edits, debounced.
 
-Diff mode is reused for reviewing agent changes ([§16](#16-ai-agent-pane)), comparing recovery
-files with files on disk ([§5.7](#57-crash-recovery)), and comparing with the Git index
-([§12](#12-git-integration)).
+Diff mode is reused for reviewing agent changes ([§16](#16-ai-agent-pane)), comparing
+recovered text with files on disk ([§5.7](#57-crash-recovery)), and comparing with the Git
+index ([§12](#12-git-integration)).
 
 ---
 
@@ -1436,7 +1619,10 @@ file with an open modified buffer asks first.
 
 - An overlay with an input line, a result list with match highlights, and a preview pane
   (syntax highlighted, read through the environment).
-- Matching uses `nucleo` (D21) in a worker task, with results streamed as sources produce them.
+- Matching uses `nucleo` (D21). It matches on its own `rayon` thread pool, limited to a few
+  threads; the picker worker feeds items through nucleo's injector, calls `tick()` when nucleo
+  signals new results, and publishes snapshots of the top results to the core. Results stream
+  in as sources produce them.
 
 | Source | Command | Notes |
 |--------|---------|-------|
@@ -1517,8 +1703,8 @@ credentials must be available in that environment (see [§27](#27-open-questions
 | `session/cancel` | Sent by `<C-c>` in the pane or `:Agent cancel`. |
 | `session/set_mode` | `:Agent mode {mode}` when the agent offers modes. |
 | `fs/read_text_file` | Serve the buffer's current text (including unsaved changes) if the file is open; otherwise read through the environment. Honors `line` and `limit`. |
-| `fs/write_text_file` | Apply to the buffer, not the disk (see [§16.5](#165-reviewing-agent-changes)). |
-| `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | Run the command in the project environment from an argument vector, stream output into the pane, enforce the output byte limit. Requires confirmation unless allowed for the session. |
+| `fs/write_text_file` | Apply to the buffer and save to disk once permitted ([§16.5](#165-reviewing-agent-changes)). |
+| `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | Run the command in the project environment from an argument vector, stream output into the pane, enforce the output byte limit. Requires confirmation unless allowed for the session. After the command exits, via checks project buffers for external changes (`checktime`). |
 
 ### 16.4 Pane layout and interaction
 
@@ -1553,34 +1739,56 @@ credentials must be available in that environment (see [§27](#27-open-questions
 
 ### 16.5 Reviewing agent changes
 
+Agents expect their edits to be on disk: they run builds and tests and use their own tools
+(search, `git diff`) right after editing. via therefore saves agent edits immediately and keeps
+them reversible (D25).
+
 ```mermaid
 sequenceDiagram
     participant A as Agent
     participant V as via (ACP client)
-    participant B as Buffer
+    participant D as Buffer and disk
     participant U as User
     A->>V: session/request_permission (edit src/lib.rs)
     V->>U: prompt in pane
     U-->>V: allow once
     V-->>A: selected option
     A->>V: fs/write_text_file (src/lib.rs, new content)
-    V->>B: apply as one transaction (marked "agent turn 3")
+    V->>V: record pre-turn snapshot (first write this turn)
+    V->>D: apply as one transaction, then save atomically
     V-->>A: success
-    V->>U: card "3 changes - review"
-    U->>V: review (gr)
-    V->>U: diff mode: pre-turn snapshot vs buffer
-    U->>V: accept (or reject = undo turn)
-    U->>V: :w (writes to disk)
+    A->>V: terminal/create (cargo test)
+    V->>U: confirm command
+    V-->>A: output and exit status
+    V->>D: checktime project buffers
+    U->>V: review turn (gr)
+    V->>U: diff mode: pre-turn snapshot vs current
+    U->>V: accept, or reject (restores buffer and disk)
 ```
 
-- Agent writes change buffers, never the disk (D25). Each write becomes a transaction tagged
-  with the agent turn; files not yet open are loaded as buffers first.
-- Reviewing opens diff mode comparing the snapshot from before the turn with the current
-  buffer. The user can keep everything, revert everything (one undo step per file), or move
-  individual hunks with `do`/`dp`.
-- Files reach the disk only when the user writes them (`:w`, `:wa`, or "accept and write").
-- Configuration can relax this per agent: `review = "auto-accept"` keeps changes without a
-  review prompt, but they still go to buffers, not disk. The default is `review = "always"`.
+- **Permission.** A write is accepted when the user granted permission for an edit in the
+  current turn (`session/request_permission`). Otherwise via asks before writing, showing the
+  file and a summary of the change. Per-agent configuration can allow writes for a whole
+  session.
+- **Clean start.** When the user sends a prompt while project buffers have unsaved changes, via
+  offers to save them first. An agent write to a file that still has unsaved user changes,
+  from before or during the turn, asks which version to keep, so an agent's save never writes
+  the user's unreviewed edits.
+- **Pre-turn snapshot.** On the first write to a file in a turn, via records the file's
+  content before the turn, or that the file did not exist.
+- **Write path.** Each write becomes one transaction in the file's buffer (loading the file as
+  a buffer if needed), tagged with the agent turn, and the buffer is then saved atomically
+  ([§5.6](#56-loading-and-saving-files)).
+- **Review.** `gr` on a turn in the transcript, or `:Agent review`, opens diff mode comparing
+  each pre-turn snapshot with the current buffer; `do` and `dp` move individual hunks.
+- **Accept and reject.** Accepting drops the snapshots. Rejecting restores every file the
+  agent wrote in that turn, in the buffer and on disk, as one undo step per file, and deletes
+  files the agent created. With `review = "always"` (the default), via asks for a decision when
+  the turn ends; with `review = "on-demand"`, changes stay until the user reviews them.
+- **Limits.** Rejecting covers only writes made through ACP. Files changed by commands the
+  agent ran (formatters, code generators) or by the agent's own tools are picked up by
+  `checktime` when the command exits but are not part of the snapshot; Git shows those
+  changes.
 
 ### 16.6 Failure handling
 
@@ -1607,10 +1815,21 @@ sequenceDiagram
 Base directories are resolved with the `etcetera` crate using the XDG strategy on both Linux
 and macOS.
 
-**Project trust** (D29): a project configuration can set language server and agent commands,
-which run code. via therefore ignores `.via/config.toml` until the user runs `:Trust` for that
-project root (in that environment). Trust decisions are stored in persistent state and can be
-revoked with `:Trust revoke`.
+**Project trust** (D29). Language servers can run project code when they start (for example,
+rust-analyzer runs build scripts and procedural macros), and a project configuration can set
+language server, agent, and `make` commands. via therefore asks once per project root, the
+first time a language server would start there or a `.via/config.toml` exists, whether to
+trust the project.
+
+- **Untrusted** projects get editing, highlighting, Git, and search, but no language servers
+  and no project configuration. `:Trust` changes the decision later.
+- **Trusted** projects record the environment and project root for language servers and,
+  separately, the BLAKE3 hash of `.via/config.toml` at approval time, along with a copy of the
+  approved file. If the configuration file changes (for example after `git pull` or checking
+  out a branch), via ignores it until the user approves it again: `:Trust` then shows the
+  differences from the approved copy and asks.
+- Trust records live in persistent state ([§18](#18-persistent-state)); `:Trust show` lists
+  them and `:Trust revoke` removes them.
 
 ### 17.2 Structure
 
@@ -1627,17 +1846,24 @@ revoked with `:Trust revoke`.
 | `[grep]`, `[make]` | Programs and error formats |
 | `[remote]` | Idle disconnect timeout, polling interval |
 | `[container]` | Engine (`docker` or `podman`), `devcontainer` CLI path |
-| `[files]` | Recovery, large-file limits |
+| `[files]` | Recovery journal sync interval, large-file limits, binary detection |
+| `[persist]` | Persistence skip list, register persistence |
 | `[log]` | Log level |
 
 [Appendix B](#appendix-b-example-configuration) has a complete example.
 
 ### 17.3 Validation
 
-- Parsed with `serde` and the `toml` crate, rejecting unknown keys (`deny_unknown_fields`), so
-  typos are reported rather than ignored.
-- Errors include the file, line, column, and the key path, and appear as messages after
-  startup; valid parts of the file still apply.
+Configuration is parsed in two stages, so one mistake does not discard the rest of the file:
+
+1. The file is parsed into a `toml` table that keeps source spans. A TOML syntax error stops
+   here: via uses the defaults for the whole file and reports the error.
+2. Each section is deserialized on its own into a `serde` struct that rejects unknown keys
+   (`deny_unknown_fields`). A section with an error falls back to its defaults. Entries in
+   `[editor]` and `[keymap.*]` are validated one by one through the option registry and the
+   key-notation parser, so only the faulty entry is skipped.
+
+- Errors include the file, line, column, and key path, and appear as messages after startup.
 - `:Config edit` opens the user configuration; `:Config reload` reloads it.
 
 ---
@@ -1646,16 +1872,26 @@ revoked with `:Trust revoke`.
 
 | Data | Location | Format |
 |------|----------|--------|
-| Registers (except `+`, `*`), global and file marks, last positions, jump lists, change lists, command and search history, recent files, trusted projects | `$XDG_STATE_HOME/via/state.json` | Versioned JSON |
-| Undo trees | `$XDG_STATE_HOME/via/undo/<hash of location>` | Versioned serde format (see [§27](#27-open-questions)) |
-| Recovery files | `$XDG_STATE_HOME/via/recovery/` | Versioned JSON with the text snapshot |
+| Registers (except `+`, `*`), global and file marks, last positions, jump lists, change lists, command and search history, recent files, trust records | `$XDG_STATE_HOME/via/state.json` | Versioned JSON |
+| Approved project configurations | `$XDG_STATE_HOME/via/trust/` | Copies of approved files |
+| Undo trees | `$XDG_STATE_HOME/via/undo/<BLAKE3 hash of location>` | Magic number and format version, then serde data (see [§27](#27-open-questions)) |
+| Recovery data | `$XDG_STATE_HOME/via/recovery/`; `$XDG_RUNTIME_DIR/via/recovery/` for skip-list paths | Snapshot plus append-only journal ([§5.7](#57-crash-recovery)) |
 | Logs | `$XDG_STATE_HOME/via/log/` | Text |
 | Caches | `$XDG_CACHE_HOME/via/` | Implementation-defined |
 
+- **Stable names and hashes** (D37): file names and content fingerprints use BLAKE3, never
+  Rust's `DefaultHasher`, whose output is not stable across processes or Rust versions.
 - **Concurrency:** several via instances can run at once. On write, each instance re-reads the
-  state file and merges entries by timestamp (as Vim's viminfo/Neovim's shada do), then writes
-  atomically.
-- **Privacy:** state files are created with mode 0600; registers can contain secrets. Option
+  state file and merges entries by timestamp (as Vim's viminfo and Neovim's shada do), then
+  writes atomically.
+- **Skip list** (D38): `persist.skip` lists path patterns whose files get no undo file, marks,
+  last position, or recent-file entry, and whose recovery data stays in the runtime directory
+  ([§5.7](#57-crash-recovery)). The default list is `/tmp/*`, `/var/tmp/*`, `/private/tmp/*`,
+  `/private/var/tmp/*`, `$TMPDIR/*`, `/dev/shm/*`, and `/run/user/*`, matched against local and
+  remote paths. It covers the temporary files that tools such as `pass`, `sudoedit`,
+  `crontab -e`, and `kubectl edit` hand to an editor. `:setlocal noundofile` excludes any
+  other file.
+- **Privacy:** state files are created with mode 0600; registers can contain secrets.
   `persist.registers = false` disables saving registers. Clipboard registers are never saved.
 - **Limits:** history and register sizes are bounded (Vim's `history` and `shada`-style limits).
 
@@ -1665,11 +1901,16 @@ revoked with `:Trust revoke`.
 
 - `tracing` with `tracing-appender` writes rotating logs to the state directory. The level comes
   from configuration, `--log-level`, or the `VIA_LOG` environment variable (default `warn`).
+- Release builds enable `contracts/override_log` (`AGENTS.md` §7.1), which reports contract
+  violations through the `log` crate. via depends on `log` and keeps `tracing-subscriber`'s
+  default `tracing-log` feature, so initializing the subscriber with `try_init()` also installs
+  the `log`-to-`tracing` bridge, and contract violations reach the log file.
 - User-facing messages go to the message area and `:messages`, not the log, and vice versa.
 - Logs never contain file contents, credentials, or agent conversation text at default levels;
   traces that include them require the `trace` level.
-- On panic, via's hook writes recovery files for modified buffers and a crash report (backtrace,
-  version, recent log lines) to the state directory; ratatui's hook restores the terminal.
+- On panic, via's hook writes final recovery snapshots from the recovery registry
+  ([§5.7](#57-crash-recovery)) and a crash report (backtrace, version, recent log lines) to
+  the state directory; ratatui's hook restores the terminal.
 - `:Lsp log` and `:Agent log` show the captured stderr of language servers and agents.
 
 ---
@@ -1683,9 +1924,11 @@ revoked with `:Trust revoke`.
 - Messages follow Vim's style and numbers where an equivalent exists (`E37: No write since
   last change`), and otherwise use a `via:` prefix with the failing operation, its target, and
   the cause.
-- Contract violations are bugs. Because they panic, the panic hook
-  ([§19](#19-logging-and-diagnostics)) writes recovery files first, so even a bug does not lose
-  work.
+- Contract violations are bugs. In debug and test builds they panic, and the panic hook
+  writes recovery data first ([§5.7](#57-crash-recovery)). In release builds they are logged
+  (`override_log`, D34) and execution continues, so module boundaries also fail safely where a
+  violation could otherwise crash the editor or corrupt data
+  ([§5.3](#53-edits-transactions-and-change-sets)).
 
 ---
 
@@ -1694,12 +1937,14 @@ revoked with `:Trust revoke`.
 | Threat | Mitigation |
 |--------|------------|
 | Terminal escape sequences in file contents, file names, Git/LSP output, agent text | Control characters are displayed visibly; all output goes through ratatui ([§5.2](#52-coordinates), `AGENTS.md` §8.4). |
-| Code execution from opened files | Modelines are off by default; project configuration is ignored until trusted ([§17.1](#171-files-and-precedence)). |
+| Code execution from opened files and projects | Modelines are off by default; untrusted projects start no language servers and ignore project configuration ([§17.1](#171-files-and-precedence)). |
+| Malicious change to a trusted project's configuration (`git pull`, branch checkout) | Approval is tied to the file's content hash; a changed file is ignored until approved again ([§17.1](#171-files-and-precedence)). |
 | Shell injection through file names | Processes start from argument vectors; `--` before file names; shell commands quote expanded names ([§7.6](#76-shell-commands-and-filters), [§10.5](#105-process-execution-rules)). |
 | Man-in-the-middle on SSH | Strict host-key checking; never disabled ([§10.3](#103-ssh-environment)). |
-| Agents modifying files or running commands without consent | Permission prompts; agent writes go to buffers and are reviewed; commands require confirmation ([§16](#16-ai-agent-pane)). |
+| Agents modifying files or running commands without consent | Permission prompts; writes not covered by a granted permission are confirmed; every agent write can be rejected, restoring buffer and disk; commands require confirmation ([§16](#16-ai-agent-pane)). |
 | Prompt injection through files an agent reads | Agents cannot act without the user's permission flow; via does not auto-approve on the agent's behalf. |
 | Credential leakage | via never stores provider credentials (agents do); environment variable values and conversation text are excluded from logs; state files are 0600. |
+| Secrets persisted in undo files, history, or recovery data | Skip list for temporary and shared-memory paths; their recovery data stays in the runtime directory; state files are 0600 ([§18](#18-persistent-state)). |
 | Data loss from failed writes | Atomic save with temporary file and rename; in-place writes keep a backup until success ([§5.6](#56-loading-and-saving-files)). |
 | Pathological regular expressions | Backtrack limit; searches run off the UI thread and are cancellable. |
 | Vulnerable dependencies | `cargo audit` in the pre-commit hook and CI. |
@@ -1717,6 +1962,9 @@ revoked with `:Trust revoke`.
 | Latest-wins cancellation | Incremental search, fuzzy matching, completion, live grep |
 | Debouncing | Git hunks (after edits), diff updates, full-sync LSP servers |
 | Event batching | One render per batch of events |
+| Non-blocking dispatch | The event loop never waits on a service ([§4.7](#47-dispatch-and-backpressure)) |
+| Time-sliced typeahead | Macros, `:normal`, `:g` ([§4.8](#48-long-running-commands-and-interrupts)) |
+| Streaming I/O | Loading and saving large files ([§10.1](#101-the-environment-abstraction)) |
 | Bounded channels | Backpressure between services and the core |
 | Lazy start | Services start after the first frame |
 | Size safeguards | Large files skip tree-sitter; long lines stop at `synmaxcol` |
@@ -1821,7 +2069,7 @@ The core stack (`AGENTS.md` §8.3) is approved. Crates marked **proposed** need 
 | `lsp-types` | 0.97.x | MIT | LSP types | Proposed |
 | `async-lsp` | 0.2.x | MIT / Apache-2.0 | LSP client main loop | Proposed |
 | `imara-diff` | 0.2.x | Apache-2.0 | Diff algorithm | Proposed |
-| `nucleo` | 0.5.x | MPL-2.0 | Fuzzy matching | Proposed |
+| `nucleo` | 0.5.x | MPL-2.0 | Fuzzy matching (runs its own `rayon` pool) | Proposed |
 | `ignore` | 0.4.x | Unlicense / MIT | Directory walking, gitignore | Proposed |
 | `notify` | 9.x | CC0-1.0 | Local file watching | Proposed |
 | `unicode-segmentation` | 1.x | MIT / Apache-2.0 | Grapheme clusters | Proposed |
@@ -1829,10 +2077,13 @@ The core stack (`AGENTS.md` §8.3) is approved. Crates marked **proposed** need 
 | `encoding_rs` | 0.8.x | (Apache-2.0 / MIT) and BSD-3-Clause | Non-UTF-8 encodings | Proposed |
 | `arboard` | 3.x | MIT / Apache-2.0 | System clipboard | Proposed |
 | `etcetera` | 0.11.x | MIT / Apache-2.0 | XDG base directories | Proposed |
-| `serde_json` | 1.x | MIT / Apache-2.0 | State and recovery files | Proposed |
+| `serde_json` | 1.x | MIT / Apache-2.0 | State and recovery data | Proposed |
 | `clap` | 4.x | MIT / Apache-2.0 | Command-line arguments | Proposed |
-| `tracing`, `tracing-appender`, `tracing-subscriber` | 0.1.x / 0.2.x / 0.3.x | MIT | Logging | Proposed |
+| `tracing`, `tracing-appender`, `tracing-subscriber` (default features, including `tracing-log`) | 0.1.x / 0.2.x / 0.3.x | MIT | Logging, and the bridge from `log` | Proposed |
 | `futures` | 0.3.x | MIT / Apache-2.0 | `BoxFuture`, stream utilities | Proposed |
+| `log` | 0.4.x | MIT / Apache-2.0 | Receives contract violations in release builds (`override_log`, D34) | Proposed (required by D34) |
+| `bytes` | 1.x | MIT | Chunks in environment streams | Proposed |
+| `blake3` | 1.x | CC0-1.0 / Apache-2.0 | Stable content hashes and file names (D37) | Proposed |
 | `tokio-util` | 0.7.x | MIT | Cancellation tokens, codecs | Proposed |
 | `slotmap` | 1.x | Zlib | Generational IDs for buffers and windows | Proposed |
 | `nix` | latest | MIT | Safe signal handling for suspend | Proposed |
@@ -1843,6 +2094,11 @@ The core stack (`AGENTS.md` §8.3) is approved. Crates marked **proposed** need 
 All licenses listed are compatible with AGPL-3.0. The Claude ACP adapter (Apache-2.0) and the
 Antigravity CLI are separate programs that via launches, not linked dependencies.
 
+**Native code.** tree-sitter and the grammar crates compile C (and some C++) sources with the
+`cc` crate, so building via requires a C/C++ toolchain in development, CI, and release builds.
+These C sources are outside `cargo audit`'s RustSec coverage; grammar versions are pinned in
+`Cargo.lock` and updated deliberately, with their changes reviewed.
+
 ---
 
 ## 25. Roadmap
@@ -1852,17 +2108,19 @@ Each milestone ends with all `AGENTS.md` §15 checks passing and documentation u
 | Milestone | Deliverables | Exit criteria |
 |-----------|--------------|---------------|
 | **M0: Foundations** | Library/binary split; event loop; `Environment` trait with the local implementation; terminal lifecycle with `try_init`/`restore`; configuration loading; logging; panic hook; read-only file display. | Opens and scrolls a file; quits cleanly; a forced panic restores the terminal. |
-| **M1: Core editing** | Buffer, transactions, undo tree; Normal/Insert/Replace/Visual modes; motions, text objects, operators, counts; registers and clipboard; dot repeat; macros; marks and jump list; loading and saving with encodings and line endings; atomic save; external change detection; recovery files. | Editing test suite and Vim differential tests pass for core commands; byte-exact round-trip tests pass; recovery works after `kill -9`. |
+| **M1: Core editing** | Buffer, transactions, undo tree; Normal/Insert/Replace/Visual modes; motions, text objects, operators, counts; registers and clipboard; dot repeat; macros with interrupts; marks and jump list; loading and saving with encodings, line endings, and the `binary` option; atomic save; external change detection; recovery snapshots, edit journal, and recovery registry. | Editing test suite and Vim differential tests pass for core commands; byte-exact round-trip tests pass, including binary files; the journal recovers all edits after `kill -9`. |
 | **M2: Ex commands and layout** | Ex parser and core commands; search, `:s`, `:g`, `:sort` with the Perl-subset validation; options and `:set`; key mappings from configuration; command-line history and completion; windows, splits, tab pages, buffer list; shell commands and filters. | Ex and search test suites pass; documented deviations listed in help. |
 | **M3: Presentation and navigation** | tree-sitter highlighting with injections; themes; status line and tab line; file tree sidebar; fuzzy finder; mouse support. | Highlighting meets NFR-1 on large files; picker returns first results in under 50 ms on a 100,000-file repository. |
 | **M4: Quickfix and jobs** | Quickfix and location lists, `:grep`, `:make`, error formats, job management. | Built-in error formats parse fixture outputs. |
 | **M5: LSP** | Server lifecycle, document sync, diagnostics, completion, hover, navigation, rename, code actions, formatting, symbols. | Works with rust-analyzer, clangd, and gopls in integration tests. |
 | **M6: Git and diff mode** | Diff mode; Git status, signs, hunks, blame, index diff. | Diff mode matches Vim on fixture files; Git features work on test repositories. |
+| **Checkpoint: self-hosting** | Maintainers use via for their daily work on via itself (local editing, LSP, Git, diff mode); defects found are fixed before M7. | Two weeks of daily use without data loss or blocking defects. |
 | **M7: Remote environments** | SSH environment; devcontainer attach and start; remote LSP, Git, grep. | Full feature set works against an SSH server and a devcontainer in CI. |
-| **M8: AI agent pane** | ACP client; pane UI; permissions; buffer-based edits with diff review; terminals; presets for Antigravity and Claude. | End-to-end tests with a fake ACP agent; manual verification with both presets. |
+| **M8: AI agent pane** | ACP client; pane UI; permissions; agent edits saved with pre-turn snapshots, review in diff mode, and reject; terminals with `checktime`; presets for Antigravity and Claude. | End-to-end tests with a fake ACP agent, including reject after an agent-run command; manual verification with both presets. |
 | **M9: Persistence and 1.0** | Persistent undo and state; trust management; help documentation; performance tuning against NFRs; packaging. | All NFR targets met or revised; 1.0 release. |
 
 M5 to M8 depend on M0 to M2 but are largely independent of each other and can be reordered.
+The hex editing mode (D33) follows in a 1.x release.
 
 ---
 
@@ -1871,16 +2129,19 @@ M5 to M8 depend on M0 to M2 but are largely independent of each other and can be
 | Risk | Impact | Mitigation |
 |------|--------|------------|
 | Vim compatibility is large and subtle | Users hit surprising differences | Vim differential tests from M1; documented deviations; prioritize the most-used commands. |
-| Searching requires contiguous text (fancy-regex has no rope input) | Memory and latency on very large buffers | Cache one contiguous copy per revision, search in the background, drop caches when idle; revisit if a chunked regex input becomes available. |
+| Searching requires contiguous text (fancy-regex has no rope input) | Memory for one extra copy of each recently searched large buffer; the first search after an edit copies the text (about 60 ms for 100 MiB) | Lazy per-revision cache dropped when idle; viewport-only `hlsearch` ([§7.4](#74-search)); revisit if a chunked regex input becomes available. |
 | tree-sitter grammar crates lag behind tree-sitter releases | Some languages unavailable | Pin tree-sitter to the version most grammars support; vendor grammars when needed. |
 | Agents bypass ACP file access and use their own tools | Agents may read stale disk contents or write files directly | Run agents in the project environment (D24); document that agent-side tools act on disk; review buffer changes; prefer agents that use client file access. |
 | Antigravity terms of service for third-party clients | Preset may be disallowed | Confirm terms before shipping the preset; presets are configuration and can be changed without code changes. |
 | ACP is evolving | API changes in the SDK | Use stable protocol v1 only; isolate ACP in the `acp` module; pin SDK versions. |
 | SSH interactive authentication | Hosts needing passwords or 2FA unusable at first | Key/agent authentication first; askpass support (open question). |
 | Remote non-UTF-8 file names | Some remote files cannot be opened | Clear error; revisit with a byte-based remote path type if needed. |
-| Clipboard over SSH (OSC 52) not supported by every terminal | Copy to local clipboard fails | Fall back to registers; document supported terminals. |
+| Clipboard over SSH (OSC 52) not supported by every terminal, and size-limited | Copy to the local clipboard fails | Size cap with a message ([§6.5](#65-registers-and-clipboard)); registers still work; document supported terminals. |
 | `devcontainer` CLI requires Node.js | Starting devcontainers unavailable without it | Attach works without it; clear installation guidance. |
 | Single crate grows large | Slow builds, blurred boundaries | Layered module rules; split into a workspace if needed. |
+| Native code in grammar crates | A C toolchain is required; C code is outside `cargo audit` | Pin and review grammar updates ([§24.2](#242-dependencies)). |
+| Agent changes outside ACP writes | Rejecting a turn cannot undo changes made by agent commands or the agent's own tools | `checktime` after commands; Git; documented limits ([§16.5](#165-reviewing-agent-changes)). |
+| Size of 1.0 | A long time until the first usable release | Self-hosting checkpoint after M6; M5 to M8 can be reordered or trimmed ([§25](#25-roadmap)). |
 
 ---
 
@@ -1888,18 +2149,25 @@ M5 to M8 depend on M0 to M2 but are largely independent of each other and can be
 
 | # | Question | Proposed answer |
 |---|----------|-----------------|
-| Q1 | How should SSH interactive authentication (passwords, one-time codes, security keys) work? | Implement an `SSH_ASKPASS` helper: via starts `ssh` with `SSH_ASKPASS` pointing to itself in a helper mode, which relays prompts to the running editor over a local socket and shows them in the UI. |
+| Q1 | How should SSH interactive authentication (passwords, one-time codes, security keys) work? | Implement an `SSH_ASKPASS` helper: via starts `ssh` with `SSH_ASKPASS` pointing to itself in a helper mode and `SSH_ASKPASS_REQUIRE=force` (OpenSSH 8.4 and later; without it, `ssh` ignores `SSH_ASKPASS` while a terminal is attached). The helper relays prompts to the running editor over a local socket and shows them in the UI. |
 | Q2 | How do agents get credentials on SSH hosts and in containers? | Document that agents must be installed and signed in within that environment; consider forwarding `ANTHROPIC_API_KEY`-style variables only when configured per agent. |
 | Q3 | Is the remote naming syntax (`ssh://`, `container://`) acceptable? | Yes as proposed; also accept host aliases from `~/.ssh/config`. |
-| Q4 | Should untrusted project configuration be ignored entirely, or should a safe subset (indentation options) apply? | Ignore entirely in 1.0; simpler to reason about. |
-| Q5 | Which format for undo files: JSON or a compact binary format? | Start with versioned JSON; switch to a binary format (needs a dependency) if files grow too large. |
-| Q6 | Which option defaults should differ from Vim's (D27)? | The table in [§6.7](#67-options); confirm `mouse=nvi` and `undofile` on. |
+| Q5 | Which format for undo files: JSON or a compact binary format? | Start with versioned JSON behind a magic number and format version, so a later switch to a compact or compressed format (needs a dependency) keeps users' history. |
+| Q6 | Which other option defaults should differ from Vim's (D27)? | The table in [§6.7](#67-options); `mouse=nvi` is decided; confirm `undofile` on. |
 | Q7 | Is the initial grammar set right? Is runtime grammar loading (requires `unsafe`) wanted later? | As listed in [§9.2](#92-tree-sitter-integration); no runtime loading in 1.x. |
-| Q8 | Should agents be allowed to write to disk directly after review is turned off? | No: agent changes always go to buffers; writing remains a user action. |
 | Q9 | Single crate or Cargo workspace? | Single crate now (per `AGENTS.md`); revisit at M3. |
 | Q10 | Should LSP snippets be expanded with tab stops? | Plain-text insertion in 1.0; snippet navigation in 1.x. |
 | Q11 | Should Vim's `:source` run files of ex commands? | Deferred; configuration covers startup needs. |
 | Q12 | Is requiring Node.js 22 or newer for the Claude preset acceptable? | Yes: the official Claude ACP adapter is an npm package. A native Anthropic Messages API client was considered and not chosen (D14). |
+| Q13 | Is the default persistence skip list right? | As listed in [§18](#18-persistent-state); extend it with paths found during the self-hosting checkpoint. |
+| Q14 | Which journal sync interval and compaction limits? | `fsync` after 1 second of idle time; compact at 1 MiB of journal or 10,000 records; tune with benchmarks in M1. |
+
+**Resolved during design review (2026-12-14)**
+
+| # | Resolution |
+|---|------------|
+| Q4 | Untrusted projects ignore project configuration entirely and start no language servers (D29). |
+| Q8 | Agent edits are saved to disk once permitted and can be rejected (D25). |
 
 ---
 
@@ -1931,7 +2199,7 @@ Vim's own bindings are unchanged except where noted in [§6.8](#68-documented-de
 | | `:Remote ssh {host}` | Open a tab on an SSH host |
 | | `:Container up`, `:Container attach` | Start or attach to a devcontainer |
 | | `:Lsp info`, `:Lsp restart` | Language server status and control |
-| | `:Trust`, `:Trust revoke` | Trust or distrust the project configuration |
+| | `:Trust`, `:Trust show`, `:Trust revoke` | Trust or distrust the project (language servers and project configuration); list trust records |
 
 ## Appendix B: Example Configuration
 
@@ -1983,7 +2251,7 @@ args = ["acp"]
 
 [agents.claude]
 command = "claude-agent-acp"
-review = "always"          # or "auto-accept" (changes still go to buffers)
+review = "always"          # or "on-demand"; edits are saved to disk either way
 confirm_commands = true
 
 [grep]
@@ -2020,3 +2288,10 @@ idle_disconnect_minutes = 30
 - fancy-regex syntax: <https://docs.rs/fancy-regex>
 - openssh crate: <https://docs.rs/openssh>
 - ratatui: <https://ratatui.rs/>
+
+## Appendix D: Revision History
+
+| Date | Changes |
+|------|---------|
+| 2026-12-13 | Initial draft. |
+| 2026-12-14 | Revised after design review. Decided: LF-only buffer text with `crlf(false)` searches (D32); `binary` option in 1.0, hex mode in 1.x (D33); agent edits saved to disk and rejectable (D25, [§16.5](#165-reviewing-agent-changes)); edit journal for crash recovery (D26, [§5.7](#57-crash-recovery)); one trust decision per project covering language servers, with config approval tied to its hash (D29, [§17.1](#171-files-and-precedence)); `mouse=nvi`. Added: release-mode contracts and fail-safe boundaries (D34, [§5.3](#53-edits-transactions-and-change-sets)); non-blocking dispatch and interruptible long-running commands ([§4.7](#47-dispatch-and-backpressure), [§4.8](#48-long-running-commands-and-interrupts)); synchronous command searches (D36, [§7.4](#74-search)); recovery registry for the panic hook; terminal handoff that stops the input reader ([§8.5](#85-terminal-features)); streaming environment I/O and container requirements ([§10.1](#101-the-environment-abstraction), [§10.4](#104-devcontainer-environment)); two-stage configuration validation ([§17.3](#173-validation)); persistence skip list (D38, [§18](#18-persistent-state)); OSC 52 output rules ([§6.5](#65-registers-and-clipboard)); character-boundary checks and blockwise edits across wide characters ([§5.3](#53-edits-transactions-and-change-sets), [§6.4](#64-command-catalog)); `log`, `bytes`, and `blake3` dependencies; self-hosting checkpoint ([§25](#25-roadmap)). |
