@@ -50,16 +50,25 @@ fi
 
 ### Mandatory Rust project checks
 # ensure code passes unit tests and integration tests
-if ! cargo test 
+if ! cargo test --locked --all-targets --all-features
 then
-    echo "Some tests are not passing.  Please fix and run 'cargo test' for more information."
+    echo "Some tests are not passing.  Please fix and run 'cargo test --locked --all-targets --all-features' for more information."
     exit 1
 fi
 
-# ensure code passes clippy linter
-if ! cargo clippy --locked --all-targets --all-features -- -D warnings 
+# ensure doctests pass once a library target exists
+if [ -f src/lib.rs ]; then
+    if ! cargo test --locked --doc --all-features
+    then
+        echo "Some doctests are not passing.  Please fix and run 'cargo test --locked --doc --all-features' for more information."
+        exit 1
+    fi
+fi
+
+# ensure code passes clippy linter (including banning unwrap/expect in production code)
+if ! cargo clippy --locked --all-targets --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used
 then
-    echo "There are some clippy linter issues.  Run 'cargo clippy --locked --all-targets --all-features -- -D warnings' for more information."
+    echo "There are some clippy linter issues.  Run 'cargo clippy --locked --all-targets --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used' for more information."
     exit 1
 fi
 
@@ -70,10 +79,10 @@ then
     exit 1
 fi
 
-# documentation builds without issues
-if ! cargo doc --locked --no-deps --all-features
+# documentation builds without warnings or errors
+if ! RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 then
-    echo "There are some documentation build issues.  Run 'cargo doc --locked --no-deps --all-features' for more information."
+    echo "There are some documentation build issues.  Run 'RUSTDOCFLAGS=\"-D warnings\" cargo doc --locked --no-deps --all-features' for more information."
     exit 1
 fi
 

@@ -51,8 +51,8 @@ These rules apply to every change. Each one is explained in more detail later in
 | # | Rule | Details |
 |---|------|---------|
 | 1 | **Zero warnings.** Code compiles cleanly; clippy runs with `-D warnings`. | [§6](#6-rust-coding-standards), [§15](#15-verification-commands) |
-| 2 | **No `.unwrap()` / `.expect()` in production code.** Propagate errors with `?`, `match`, `if let`, or combinators. | [§6.1](#61-error-handling) |
-| 3 | **No panics in library code.** Return `Result<T, E>`. Contract violations are the only sanctioned panics (they signal bugs, not runtime conditions). | [§6.1](#61-error-handling), [§7](#7-design-by-contract) |
+| 2 | **No `.unwrap()` / `.expect()` in production code.** Propagate errors with `?`, `match`, `if let`, or combinators (enforced by clippy). | [§6.1](#61-error-handling), [§15](#15-verification-commands) |
+| 3 | **No panics in library code.** Return `Result<T, E>`. Contract violations panic only in debug/test builds; release builds use `contracts`'s `override_log` feature so violations log instead of crashing. | [§6.1](#61-error-handling), [§7](#7-design-by-contract) |
 | 4 | **Custom errors use `thiserror`.** | [§6.1](#61-error-handling) |
 | 5 | **Borrow before cloning; keep iterators lazy; minimize allocations.** | [§6.2](#62-ownership-borrowing-and-performance) |
 | 6 | **No `unsafe`** unless absolutely necessary, and then only with a `// SAFETY:` comment and explicit user approval. | [§6.3](#63-unsafe-code) |
@@ -95,8 +95,8 @@ shortcoming.
 - Development Container (devcontainer) support
 - Remote editing over SSH, similar to Emacs TRAMP mode
 - An AI agent chat pane supporting multiple providers:
-  - Google Antigravity
-  - Anthropic
+  - Google Antigravity's Gemini models
+  - Anthropic's Claude and later models
 
 ### 2.4 Project status
 
@@ -121,6 +121,7 @@ Consequences for agents:
 | [`AGENTS.md`](AGENTS.md) | This guide. |
 | [`rust-instructions.md`](rust-instructions.md) | Mandatory Rust coding conventions. |
 | [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) | Crate manifest and locked dependency graph (edition 2024). `Cargo.lock` is committed. |
+| [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
 | [`src/main.rs`](src/main.rs) | Binary entry point. |
 | [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) | Development container definition. |
 | [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
@@ -222,7 +223,9 @@ project-specific detail. It does not replace that document.
 
 - Return `Result<T, E>` from every fallible operation. Propagate with `?`.
 - Do **not** call `.unwrap()` or `.expect()` outside of tests. This includes `Mutex::lock()`,
-  `parse()`, indexing helpers, and channel operations. Handle the error or propagate it.
+  `parse()`, indexing helpers, and channel operations. Handle the error or propagate it. This
+  rule is enforced automatically by Clippy (`-D clippy::unwrap_used -D clippy::expect_used`,
+  with [`clippy.toml`](clippy.toml) allowing them in tests).
 - Do **not** use `panic!`, `unreachable!`, `todo!`, or unchecked indexing (`slice[i]`) in
   paths where the input could be out of range. Prefer `.get(i)` and return an error.
 - Define error types with [`thiserror`](https://docs.rs/thiserror) (version 2). Each module
@@ -302,9 +305,13 @@ Contracts and `Result` serve different purposes:
 | Input from outside the program: files, keystrokes, config, ex commands, LSP/SSH/network/AI responses, environment | `Result` with a descriptive error. **Never** a contract. |
 | An expected runtime condition: file not found, permission denied, server unavailable | `Result` |
 
-A contract violation panics. That is acceptable only because a violation means the program
-already has a bug. Anything that can happen at runtime in a correct program is an error, not a
-contract violation.
+In debug and test builds, a contract violation panics so programming bugs fail loudly during
+development and CI. In **release builds**, enable the `contracts` crate's `override_log`
+feature so violations emit a `log::error!` entry instead of panicking, ensuring an unexpected
+contract violation never crashes the editor or discards unsaved buffers. Because execution
+continues after logging in release builds, contracts still represent programming bugs only—never
+use them to validate untrusted external input, and always return `Result` for anything that can
+happen at runtime in a correct program.
 
 ### 7.2 Where to apply contracts
 
@@ -315,14 +322,33 @@ contract violation.
   follows its end).
 - **Traits that define subsystem interfaces.** Use `#[contract_trait]` on both the trait and
   every implementation so that all implementors honor the same contract.
+  - **Async trait limitation and fallback:** `#[contract_trait]` does not reliably support
+    `async fn` in traits (return-position `impl Trait` / RPITIT or `#[async_trait]`) or
+    `impl Trait` return types. For async subsystem traits (such as file access, process
+    execution, LSP, SSH, or AI backends), do **not** put `#[contract_trait]` on the trait
+    itself. Instead, use one of these explicit fallbacks:
+    1. **Contract-guarded wrapper type:** Wrap the trait object or generic backend in a
+       facade struct whose boundary methods enforce preconditions/postconditions (or delegate
+       to contract-guarded validation helpers), keeping the trait methods unadorned.
+    2. **Synchronous contract helpers + conformance tests:** Factor argument and state
+       invariants into pure synchronous helper functions or newtypes guarded by `#[requires]`
+       / `#[ensures]` / `#[invariant]` that every async trait method calls at its boundary,
+       paired with shared trait conformance tests run against every implementation.
 
 ### 7.3 Choosing the contract mode
 
 | Attribute | Checked in | Use for |
 |-----------|-----------|---------|
-| `requires` / `ensures` / `invariant` | All builds | Cheap checks at module boundaries |
-| `debug_requires` / `debug_ensures` / `debug_invariant` | Debug builds | Checks on hot paths (per keystroke or per frame) or checks costing more than O(1) |
-| `test_requires` / `test_ensures` / `test_invariant` | `cfg(test)` only | Expensive checks, such as comparing against a slow but obviously correct reference implementation |
+| `requires` / `ensures` / `invariant` | All builds (panics in debug/test; logs via `override_log` in release builds) | Cheap checks at module boundaries |
+| `debug_requires` / `debug_ensures` / `debug_invariant` | Debug builds (compiled out of release builds) | Checks on hot paths (per keystroke or per frame) or checks costing more than O(1) |
+| `test_requires` / `test_ensures` / `test_invariant` | `cfg(test)` only (unaffected by `override_log`) | Expensive checks, such as comparing against a slow but obviously correct reference implementation |
+
+Release builds enable `contracts/override_log` (for example,
+`cargo build --release --features contracts/override_log`), which emits `log::error!` instead
+of panicking and requires the `log` crate as a dependency once logging is wired up. Pass
+`--features contracts/override_log` for release builds rather than enabling it via a crate
+feature included in `--all-features`, so `cargo test --all-features` keeps panicking assertions
+active for contract tests.
 
 Import the attributes with `use contracts::*;`.
 
@@ -385,8 +411,9 @@ fn move_down_rejects_zero_count() {
 }
 ```
 
-Contracts declared with `debug_*` are compiled out of release builds; run such tests under the
-default (debug) test profile.
+Contracts declared with `debug_*` are compiled out of release builds, and `override_log`
+converts non-`test_*` contract failures into log entries instead of panics; run contract tests
+under the default (debug) test profile without `contracts/override_log`.
 
 ---
 
@@ -533,7 +560,7 @@ deliberate, settled deviation from Vim.
   - literals, `.`, character classes (`[...]`, `[[:alpha:]]`), `\d \w \s \D \W \S`, Unicode
     properties (`\p{L}`), and escapes such as `\t`, `\n`, `\e`, and `\x{263A}`;
   - greedy, lazy (`*?`), and possessive (`*+`) quantifiers, plus `{n,m}`;
-  - anchors and assertions `^`, `\A`, `\z`, `\Z`, `\b`, `\B`, `\G`, and `\K`;
+  - anchors and assertions `^`, `$`, `\A`, `\z`, `\Z`, `\b`, `\B`, `\G`, and `\K`;
   - capturing, non-capturing (`(?:...)`), named (`(?<name>...)`), and atomic (`(?>...)`)
     groups;
   - backreferences `\1`, `\g1`, and `\k<name>`;
@@ -550,24 +577,32 @@ deliberate, settled deviation from Vim.
   | `\v` | vertical tab (`\x0B`) only | any vertical whitespace |
   | `\<`, `\>` | start / end of word | literal `<` / `>` |
   | `\u`, `\U` | Unicode code point escapes (`\u00E9`, `\U0001F600`) | case modifiers |
+  | `(?R)` | inline CRLF flag (`regex-syntax` flag `R`, if accepted by the parser) | recursive match of the whole pattern |
+  | `&&`, `--`, `~~` inside `[...]` | character class intersection, difference, symmetric difference | literal characters (Perl requires `(?[ ... ])`) |
 
 - **Reject fancy-regex-only syntax.** Constructs that are not Perl syntax are outside the
   supported subset and fail validation: `(?P<name>...)`, `(?P=name)`, `\g<name>` / `\g<1>`
-  (subroutine calls), `(?~...)` (absent repeater), `\O`, the `regex`-crate word-boundary
-  forms (`\b{start}`, `\b{end}`, `\b{start-half}`, `\b{end-half}`), and anything
-  enabled only by fancy-regex's Oniguruma mode (which stays disabled).
-- **Perl constructs that fancy-regex lacks** (such as `\Q...\E`, `(?1)`, `(?R)`, `(?&name)`,
-  `\g{N}`, `\k{name}`, `\V`, `\b{wb}`-style boundary types, and branch reset `(?|...)`) are
-  already rejected by the fancy-regex parser. Turn those parser errors into clear user-facing
-  messages that name the construct.
+  (subroutine calls), `(?~...)` (absent repeater), `\O`, non-Perl inline flags `(?U)` (swap
+  greediness) and `(?-u)` (disable Unicode; Perl uses `(?a)` / `(?d)` / `(?l)` instead), the
+  `regex`-crate word-boundary forms (`\b{start}`, `\b{end}`, `\b{start-half}`,
+  `\b{end-half}`), and anything enabled only by fancy-regex's Oniguruma mode (which stays
+  disabled).
+- **Perl constructs that fancy-regex lacks** (such as `\Q...\E`, `(?1)`, `(?&name)`, `\g{N}`,
+  `\k{name}`, `\V`, `\b{wb}`-style boundary types, and branch reset `(?|...)`) are already
+  rejected by the fancy-regex parser. Turn those parser errors into clear user-facing messages
+  that name the construct.
 - **Validate before compiling.** Put the subset checks in one validation function that every
   pattern-taking command goes through. Test each rejected construct, and test that escaped
   forms (such as `\\h`) and the same characters inside character classes are handled
   correctly.
 - **Line anchors follow the Vim convention: `^` and `$` match at every line of the buffer.**
   This is Perl's `/m` behavior, enabled by default.
-  - Build every pattern with `RegexBuilder::multi_line(true)`. Also set `crlf(true)` so that
-    `$` matches before `\r\n` line endings; without it, `$` never matches on a CRLF line.
+  - Build every pattern with `RegexBuilder::multi_line(true)`. Enable `crlf(true)` **only for
+    CRLF-formatted buffers**: while `crlf(true)` makes `$` match before `\r\n` line endings
+    (without it, `$` never matches on a CRLF line), it also makes `^` and `$` treat bare `\r`
+    as a line break and prevents `.` from matching `\r` (unlike Perl, where `.` matches `\r`).
+    Leave `crlf(false)` on LF-formatted buffers so embedded `\r` characters are not treated as
+    line breaks.
   - `\A` and `\z` still anchor to the start and end of the whole buffer, and `\Z` to the end
     before a final line break. Users who want whole-text `^`/`$` can write `(?-m)`.
   - `.` does not match a line break (as in Vim and in Perl without `/s`). Users can opt in
@@ -593,20 +628,26 @@ as written; do not translate Perl replacement syntax.
 | Purpose | via (fancy-regex) | Perl |
 |---------|-------------------|------|
 | Numbered group | `$1`, `${1}` | `$1`, `${1}` |
-| Numbered group followed by a letter, digit, or `_` | `${1}x` only (`$1x` means a group named `1x`) | `${1}x` or `$1x` |
+| Numbered group followed by a letter or `_` | `${1}x` only (`$1x` means a group named `1x`) | `${1}x` or `$1x` |
+| Numbered group followed by a digit | `${1}0` only (`$10` means group `10`) | `${1}0` only (`$10` means group `10`) |
 | Named group | `$name`, `${name}` | `$+{name}` |
 | Whole match | `$0`, `${0}` | `$&` |
 | Literal `$` | `$$` | `\$` |
 | Backslash escapes (`\n`, `\t`, `\\`) | none: `\` is copied literally | interpreted |
-| Numbered reference when the pattern has named groups | error (use the name) | allowed |
+| Numbered reference (other than `$0`) when the pattern has named groups | error (use the name; `$0` is still allowed) | allowed |
 | Reference to a nonexistent group | error (see below) | empty string |
 
 - **Validate replacement strings before substituting.** The expander silently expands an
-  invalid or unknown group reference to an empty string. Call `Expander::check(template,
-  &regex)` first and report any error to the user, so that a typo never deletes text.
-- **Point users to the right form.** When validation fails on a Perl-style construct (`$&`,
-  `$+{name}`, `\$`), say which form to use instead (for example, "use `$0` for the whole
-  match").
+  invalid or unknown group reference to an empty string. Call
+  `Expander::default().check(template, &regex)` first and report any error to the user, so
+  that a typo never deletes text.
+- **Check separately for Perl-style replacement constructs.** `Expander::default().check` does
+  **not** reject `$&`, `$+{name}`, or `\$`—because `&` and `+` are not capture-name characters
+  and `\` is literal in `Expander::default()`, it silently treats `$&` and `$+{name}` as
+  literal text and `\$1` as literal `\` followed by group 1. Run a dedicated pre-check on the
+  replacement template to detect Perl-style constructs (`$&`, `$+{name}`, `\$`) and point
+  users to the right form (for example, "use `$0` for the whole match" or "use `$$` for a
+  literal `$`"); users write `$$` whenever they want a literal `$`.
 - **Keep these differences documented.** The table above is the source of truth. Reproduce it
   in the rustdoc of the substitute implementation and in the user-facing help for `:s`, and
   keep all copies in sync when behavior changes.
@@ -744,8 +785,8 @@ cargo test --locked --all-targets --all-features
 #    until then this command reports "no library targets found".
 cargo test --locked --doc --all-features
 
-# 3. Clippy, with warnings treated as errors
-cargo clippy --locked --all-targets --all-features -- -D warnings
+# 3. Clippy, with warnings and unwrap/expect in production code treated as errors
+cargo clippy --locked --all-targets --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used
 
 # 4. Formatting
 cargo fmt -- --check
@@ -806,8 +847,9 @@ Notes:
       alternatives; fancy-regex match `Result`s are handled.
 - [ ] Patterns go through the Perl-subset validation in
       [§10.1](#101-regular-expressions); no Vim regex syntax is introduced.
-- [ ] Patterns are built with `multi_line(true)` and `crlf(true)`; replacement strings are
-      validated with `Expander::check` before substituting.
+- [ ] Patterns are built with `multi_line(true)` (and `crlf(true)` for CRLF buffers);
+      replacement strings are validated with `Expander::default().check` and checked for
+      Perl-style constructs before substituting.
 - [ ] No new dependency outside the core stack without user approval; licenses are AGPL-3.0
       compatible.
 - [ ] Documentation (README, this guide) reflects the change.

@@ -136,7 +136,9 @@ Before publishing or reviewing Rust code, ensure:
 - [ ] **Future Proofing**: Private fields in structs, sealed traits where appropriate
 
 ### Mandatory Tooling Checks
-- [ ] **Tests**: Must pass: `cargo test`
-- [ ] **Clippy**: Must pass: `cargo clippy --locked --all-targets --all-features -- -D warnings`
+- [ ] **Tests**: Must pass: `cargo test --locked --all-targets --all-features`
+- [ ] **Doctests** (when `src/lib.rs` exists): Must pass: `cargo test --locked --doc --all-features`
+- [ ] **Clippy**: Must pass: `cargo clippy --locked --all-targets --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used`
 - [ ] **Rustfmt**: Must pass: `cargo fmt -- --check`
-- [ ] **Rustdoc**: Must pass: `cargo doc --locked --no-deps --all-features`
+- [ ] **Rustdoc**: Must pass: `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features`
+- [ ] **Audit**: Must pass: `cargo audit`

@@ -1,0 +1,4 @@
+# Allow `.unwrap()` and `.expect()` in test code while denying them in
+# production code via `-D clippy::unwrap_used -D clippy::expect_used`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
