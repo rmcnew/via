@@ -1,0 +1,13 @@
+[package]
+name = "via"
+version = "0.1.0"
+edition = "2024"
+authors = ["Richard Scott McNew"]
+description = "A text editor"
+license = "AGPL-3.0-only"
+repository = "https://github.com/rmcnew/via"
+#documentation = "https://docs.rs/via"  # uncomment after initial publishing to crates.io
+rust-version = "1.97.1"
+
+[dependencies]
+contracts = "0.6.11"

@@ -1,0 +1,886 @@
+# Agent Guide for via
+
+This document is the entry point for AI coding agents and automated tools working in the `via`
+repository. It describes the project, the mandatory rules every change must follow, the
+conventions that keep the codebase consistent, and the verification steps required before a
+task is reported as complete.
+
+**How to use this guide**
+
+1. Read this file in full at the start of every task.
+2. Read [`rust-instructions.md`](rust-instructions.md) before writing, modifying, or reviewing
+   any Rust code. It is mandatory (see [Section 1](#1-mandatory-rules)).
+3. When the two documents overlap, the more specific rule wins: project-specific rules in this
+   file refine the general Rust conventions in `rust-instructions.md`.
+4. Direct instructions from the user take precedence over both documents. If a user request
+   conflicts with a rule here, point out the conflict before proceeding.
+
+---
+
+## Table of Contents
+
+1. [Mandatory Rules](#1-mandatory-rules)
+2. [Project Overview](#2-project-overview)
+3. [Repository Layout](#3-repository-layout)
+4. [Development Environment](#4-development-environment)
+5. [Agent Workflow](#5-agent-workflow)
+6. [Rust Coding Standards](#6-rust-coding-standards)
+7. [Design by Contract](#7-design-by-contract)
+8. [Architecture Principles](#8-architecture-principles)
+9. [Async and Concurrency](#9-async-and-concurrency)
+10. [Vim Compatibility](#10-vim-compatibility)
+11. [Security](#11-security)
+12. [Dependencies and Licensing](#12-dependencies-and-licensing)
+13. [Testing](#13-testing)
+14. [Documentation](#14-documentation)
+15. [Verification Commands](#15-verification-commands)
+16. [Git, Commits, and Pull Requests](#16-git-commits-and-pull-requests)
+17. [Pre-Submission Checklist](#17-pre-submission-checklist)
+18. [Maintaining This Guide](#18-maintaining-this-guide)
+
+---
+
+## 1. Mandatory Rules
+
+> [!IMPORTANT]
+> **All Rust code written, modified, refactored, or reviewed in this repository MUST comply
+> with [`rust-instructions.md`](rust-instructions.md) and with this guide.**
+
+These rules apply to every change. Each one is explained in more detail later in this guide.
+
+| # | Rule | Details |
+|---|------|---------|
+| 1 | **Zero warnings.** Code compiles cleanly; clippy runs with `-D warnings`. | [§6](#6-rust-coding-standards), [§15](#15-verification-commands) |
+| 2 | **No `.unwrap()` / `.expect()` in production code.** Propagate errors with `?`, `match`, `if let`, or combinators (enforced by clippy). | [§6.1](#61-error-handling), [§15](#15-verification-commands) |
+| 3 | **No panics in library code.** Return `Result<T, E>`. Contract violations panic only in debug/test builds; release builds use `contracts`'s `override_log` feature so violations log instead of crashing. | [§6.1](#61-error-handling), [§7](#7-design-by-contract) |
+| 4 | **Custom errors use `thiserror`.** | [§6.1](#61-error-handling) |
+| 5 | **Borrow before cloning; keep iterators lazy; minimize allocations.** | [§6.2](#62-ownership-borrowing-and-performance) |
+| 6 | **No `unsafe`** unless absolutely necessary, and then only with a `// SAFETY:` comment and explicit user approval. | [§6.3](#63-unsafe-code) |
+| 7 | **All public items have `///` rustdoc** with examples that use `?`, not `unwrap()`. | [§14](#14-documentation) |
+| 8 | **All public types implement `Debug`**, plus `Clone`, `PartialEq`, `Default`, `Display` where applicable. | [§6.4](#64-types-and-traits) |
+| 9 | **Module boundaries are guarded by contracts** using the `contracts` crate. | [§7](#7-design-by-contract) |
+| 10 | **The UI never blocks on I/O.** | [§9](#9-async-and-concurrency) |
+| 11 | **Every verification command passes** before a task is reported complete. | [§15](#15-verification-commands) |
+| 12 | **Ask before** adding dependencies, introducing `unsafe`, changing public APIs across module boundaries, or making architectural decisions. | [§5.2](#52-when-to-ask-the-user) |
+
+---
+
+## 2. Project Overview
+
+### 2.1 Purpose
+
+`via` is a modern terminal text editor with `vim` key bindings and grammar, written in async
+Rust. It provides a lean and efficient, mostly `vim`-compatible editing experience, adds
+features `vim` lacks, and changes behavior where the maintainers consider `vim`'s design a
+shortcoming.
+
+### 2.2 Vim compatibility goals
+
+- Most Vim keybindings
+- Vim editing grammar (operators, motions, text objects, counts)
+- Vim-style macros and registers
+- Ex commands (`:` commands) like Vim, with Perl regular expression syntax in place of Vim's
+  regex dialect (see [§10.1](#101-regular-expressions))
+- Vimdiff mode
+- View (read-only) mode
+- Vim-style tabs to edit multiple files or buffers simultaneously
+- Syntax highlighting for various file types
+
+### 2.3 New features beyond Vim
+
+- Full-featured file browser / file selector pane
+- Integrated hex editing mode similar to using Vim with `xxd`
+- Git integration showing the current status of files
+- Language Server Protocol (LSP) support
+- Development Container (devcontainer) support
+- Remote editing over SSH, similar to Emacs TRAMP mode
+- An AI agent chat pane supporting multiple providers:
+  - Google Antigravity's Gemini models
+  - Anthropic's Claude and later models
+
+### 2.4 Project status
+
+The project is at an early stage: the crate is a single binary (`src/main.rs`) and `contracts`
+is the only dependency. Most of the features above are planned rather than implemented. The
+core technology stack is decided (see [§8.3](#83-core-technology-stack)); those crates are
+added to `Cargo.toml` when the first code that needs them is written.
+Consequences for agents:
+
+- Expect to establish patterns, not just follow them. When a change introduces the first
+  instance of something (the first error type, the first module, the first integration test),
+  choose carefully, explain the choice to the user, and record the resulting convention in this
+  guide (see [§18](#18-maintaining-this-guide)).
+- Do not assume a subsystem exists because it is listed above. Check the source tree.
+
+---
+
+## 3. Repository Layout
+
+| Path | Purpose |
+|------|---------|
+| [`AGENTS.md`](AGENTS.md) | This guide. |
+| [`rust-instructions.md`](rust-instructions.md) | Mandatory Rust coding conventions. |
+| [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) | Crate manifest and locked dependency graph (edition 2024). `Cargo.lock` is committed. |
+| [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
+| [`src/main.rs`](src/main.rs) | Binary entry point. |
+| [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) | Development container definition. |
+| [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
+| [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. The current architecture is in [`initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md). |
+| [`SECURITY.md`](SECURITY.md) | Vulnerability reporting policy. |
+| [`CODEOWNERS`](CODEOWNERS) | Required reviewers for all paths. |
+| [`LICENSE`](LICENSE) | GNU Affero General Public License v3.0 (AGPL-3.0). |
+
+As the project grows, it follows the layout recommended by `rust-instructions.md`:
+
+- `src/lib.rs`: the library crate root, holding all editor logic.
+- `src/main.rs`: a thin binary that parses arguments, sets up the terminal and runtime, and
+  calls into the library.
+- `src/<module>.rs` or `src/<module>/mod.rs`: one module per subsystem (see [§8](#8-architecture-principles)).
+- `tests/`: integration tests with descriptive file names.
+- `examples/` and `benches/`: added as needed.
+
+Update the table above whenever a top-level file or directory is added.
+
+---
+
+## 4. Development Environment
+
+### 4.1 Toolchain
+
+- Development happens inside the devcontainer defined in
+  [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) (Ubuntu 26.04 with
+  Rust 1.97).
+- The crate uses **Rust edition 2024**.
+- Required cargo tools: `clippy`, `rustfmt`, and `cargo-audit` (all present in the
+  devcontainer).
+- If a tool is missing, report it to the user instead of skipping the check that needs it.
+
+### 4.2 Git hooks
+
+The repository keeps its git hooks in [`git-hooks/`](git-hooks/). Install them once per clone:
+
+```bash
+./git-hooks/setup-hooks.sh
+```
+
+The `pre-commit` hook rejects non-ASCII file names and runs tests, clippy, rustfmt, rustdoc,
+and `cargo audit`. **Never bypass it** with `git commit --no-verify`. If the hook fails, fix
+the cause.
+
+---
+
+## 5. Agent Workflow
+
+### 5.1 Standard task loop
+
+1. **Understand.** Read the relevant source, tests, and docs. Confirm which subsystems the
+   task touches and which contracts they expose.
+2. **Plan.** For non-trivial changes, outline the approach (types, module boundaries,
+   contracts, tests) before writing code. Prefer the smallest change that fully solves the
+   problem.
+3. **Test first where practical.** For bug fixes, write a failing regression test before the
+   fix. For new behavior, write tests alongside the implementation.
+4. **Implement** in accordance with [§6](#6-rust-coding-standards) through
+   [§12](#12-dependencies-and-licensing).
+5. **Verify** by running every command in [§15](#15-verification-commands).
+6. **Report** what changed, why, how it was verified, and anything left unresolved. If a check
+   failed or was skipped, say so explicitly and include the relevant output.
+
+### 5.2 When to ask the user
+
+Stop and ask before:
+
+- Adding, removing, or upgrading a dependency, other than adding a crate from the core stack
+  (see [§12](#12-dependencies-and-licensing)).
+- Making a foundational design decision not already settled in
+  [§8.3](#83-core-technology-stack) or in the design documents in `designs/` (for example,
+  anything listed in a design document's open questions).
+- Introducing any `unsafe` code.
+- Changing a public API or contract that other modules depend on.
+- Intentionally deviating from Vim behavior (see [§10](#10-vim-compatibility)).
+- Weakening or relaxing any rule, lint, check, or hook in this repository.
+- Committing, pushing, or opening a pull request, unless the user has asked for it.
+
+When a decision is reversible and low-impact, pick the conventional option, state the choice
+in the report, and continue.
+
+### 5.3 Scope discipline
+
+- Change only what the task requires. Do not reformat, rename, or refactor unrelated code in
+  the same change; propose it separately instead.
+- Do not leave `todo!()`, `unimplemented!()`, commented-out code, or debugging output
+  (`println!`, `dbg!`) in submitted code.
+- Do not suppress lints with `#[allow(...)]` to make checks pass. If an `allow` is genuinely
+  justified, scope it as narrowly as possible and add a comment explaining why.
+
+---
+
+## 6. Rust Coding Standards
+
+This section summarizes the most important rules from `rust-instructions.md` and adds
+project-specific detail. It does not replace that document.
+
+### 6.1 Error handling
+
+- Return `Result<T, E>` from every fallible operation. Propagate with `?`.
+- Do **not** call `.unwrap()` or `.expect()` outside of tests. This includes `Mutex::lock()`,
+  `parse()`, indexing helpers, and channel operations. Handle the error or propagate it. This
+  rule is enforced automatically by Clippy (`-D clippy::unwrap_used -D clippy::expect_used`,
+  with [`clippy.toml`](clippy.toml) allowing them in tests).
+- Do **not** use `panic!`, `unreachable!`, `todo!`, or unchecked indexing (`slice[i]`) in
+  paths where the input could be out of range. Prefer `.get(i)` and return an error.
+- Define error types with [`thiserror`](https://docs.rs/thiserror) (version 2). Each module
+  that can fail exposes its own error enum; a crate-level error type aggregates them with
+  `#[from]` conversions. Record the location of the crate-level error type in this guide when
+  it is created.
+  - Give every variant an `#[error("...")]` message, and keep the underlying cause with
+    `#[source]` or `#[from]` so that the error chain is preserved.
+  - Make variants carry structured data (paths, line numbers, command names), not
+    pre-formatted strings.
+  - Use typed `thiserror` errors throughout the library. Do not introduce `anyhow`,
+    `eyre`, or `Box<dyn Error>` as return types in library code; `Box<dyn Error>` is
+    acceptable only in doc examples.
+- Error messages are lowercase, carry no trailing punctuation, and include the context needed
+  to act on them (for example, the file path or the offending command).
+- An editor must never lose user data. Errors in I/O, LSP, Git, SSH, or AI subsystems are
+  reported in the UI (status line or message area) and must not crash the editor or discard
+  unsaved buffers.
+- The binary entry point may convert errors into a process exit code, but it still restores
+  the terminal state before exiting.
+
+### 6.2 Ownership, borrowing, and performance
+
+- Take `&str`, `&[T]`, and `&Path` parameters when ownership is not needed.
+- Clone only when ownership transfer is required; explain non-obvious clones with a comment.
+- Keep iterator chains lazy; `.collect()` only when a collection is needed.
+- Prefer zero-copy operations. Text-buffer and rendering code runs on every keystroke and
+  every frame, so avoid per-character or per-line allocations there.
+- Measure before optimizing. Performance-motivated complexity needs a benchmark or a clear
+  justification in a comment.
+
+### 6.3 Unsafe code
+
+- `unsafe` is prohibited unless there is no safe alternative. Get the user's approval first.
+- Every `unsafe` block carries a `// SAFETY:` comment explaining why each invariant holds.
+- Every `unsafe fn` documents its requirements in a `# Safety` rustdoc section.
+- Prefer a well-maintained crate that encapsulates the unsafe operation over writing it here.
+
+### 6.4 Types and traits
+
+- All public types derive or implement `Debug`. Implement `Clone`, `PartialEq`, `Eq`, `Hash`,
+  `Default`, and `Display` where they make sense.
+- Prefer enums over boolean flags and stringly-typed state (editor modes, pending operators,
+  register names, and similar are enums).
+- Use newtypes to distinguish values with the same representation but different meanings (for
+  example, a line index vs. a byte offset vs. a character column).
+- Keep struct fields private; expose behavior through methods.
+- Use builders for objects with many optional parameters.
+- Use the standard conversion traits (`From`, `TryFrom`, `AsRef`) instead of ad-hoc
+  conversion functions.
+
+### 6.5 Style
+
+- Format with `rustfmt` (default configuration). Keep lines under 100 characters where
+  possible.
+- Follow [RFC 430](https://github.com/rust-lang/rfcs/blob/master/text/0430-finalizing-naming-conventions.md)
+  naming conventions.
+- Keep functions small and focused; extract helpers rather than nesting deeply.
+- Comment on *why*, not *what*. Algorithms (text layout, diffing, regex translation, motion
+  resolution) include a short explanation of the approach.
+
+---
+
+## 7. Design by Contract
+
+`via` uses Design by Contract to define and enforce the agreements between modules. Contracts
+are written with the [`contracts`](https://docs.rs/contracts) crate.
+
+### 7.1 Contracts vs. error handling
+
+Contracts and `Result` serve different purposes:
+
+| Situation | Use |
+|-----------|-----|
+| The caller violated the documented API (a programming bug) | A contract (`requires`) |
+| The function broke its own promise (a programming bug) | A contract (`ensures`, `invariant`) |
+| Input from outside the program: files, keystrokes, config, ex commands, LSP/SSH/network/AI responses, environment | `Result` with a descriptive error. **Never** a contract. |
+| An expected runtime condition: file not found, permission denied, server unavailable | `Result` |
+
+In debug and test builds, a contract violation panics so programming bugs fail loudly during
+development and CI. In **release builds**, enable the `contracts` crate's `override_log`
+feature so violations emit a `log::error!` entry instead of panicking, ensuring an unexpected
+contract violation never crashes the editor or discards unsaved buffers. Because execution
+continues after logging in release builds, contracts still represent programming bugs only—never
+use them to validate untrusted external input, and always return `Result` for anything that can
+happen at runtime in a correct program.
+
+### 7.2 Where to apply contracts
+
+- **Public functions and methods at module boundaries.** State preconditions on arguments and
+  postconditions on results.
+- **Types with internal consistency rules.** Use `#[invariant(...)]` on the `impl` block (for
+  example: a cursor position always lies within its buffer, or a selection's start never
+  follows its end).
+- **Traits that define subsystem interfaces.** Use `#[contract_trait]` on both the trait and
+  every implementation so that all implementors honor the same contract.
+  - **Async trait limitation and fallback:** `#[contract_trait]` does not reliably support
+    `async fn` in traits (return-position `impl Trait` / RPITIT or `#[async_trait]`) or
+    `impl Trait` return types. For async subsystem traits (such as file access, process
+    execution, LSP, SSH, or AI backends), do **not** put `#[contract_trait]` on the trait
+    itself. Instead, use one of these explicit fallbacks:
+    1. **Contract-guarded wrapper type:** Wrap the trait object or generic backend in a
+       facade struct whose boundary methods enforce preconditions/postconditions (or delegate
+       to contract-guarded validation helpers), keeping the trait methods unadorned.
+    2. **Synchronous contract helpers + conformance tests:** Factor argument and state
+       invariants into pure synchronous helper functions or newtypes guarded by `#[requires]`
+       / `#[ensures]` / `#[invariant]` that every async trait method calls at its boundary,
+       paired with shared trait conformance tests run against every implementation.
+
+### 7.3 Choosing the contract mode
+
+| Attribute | Checked in | Use for |
+|-----------|-----------|---------|
+| `requires` / `ensures` / `invariant` | All builds (panics in debug/test; logs via `override_log` in release builds) | Cheap checks at module boundaries |
+| `debug_requires` / `debug_ensures` / `debug_invariant` | Debug builds (compiled out of release builds) | Checks on hot paths (per keystroke or per frame) or checks costing more than O(1) |
+| `test_requires` / `test_ensures` / `test_invariant` | `cfg(test)` only (unaffected by `override_log`) | Expensive checks, such as comparing against a slow but obviously correct reference implementation |
+
+Release builds enable `contracts/override_log` (for example,
+`cargo build --release --features contracts/override_log`), which emits `log::error!` instead
+of panicking and requires the `log` crate as a dependency once logging is wired up. Pass
+`--features contracts/override_log` for release builds rather than enabling it via a crate
+feature included in `--all-features`, so `cargo test --all-features` keeps panicking assertions
+active for contract tests.
+
+Import the attributes with `use contracts::*;`.
+
+For a free function with both pre- and postconditions, prefer the combined
+`#[contract(requires(...), ensures(...))]` attribute; it avoids attribute-ordering issues.
+
+> [!WARNING]
+> Inside an `impl` block that carries an `invariant` attribute, write method contracts as
+> separate `#[requires(...)]` / `#[ensures(...)]` attributes, **not** `#[contract(...)]`. With
+> `contracts` 0.6.11, that combination emits a label-shadowing compiler warning, which breaks
+> the zero-warning rule. The impl-level invariant processes the separate attributes correctly.
+
+### 7.4 Writing contracts
+
+- Contract expressions are side-effect free and cheap relative to the function they guard.
+- Always include a message string describing the condition in plain language.
+- Use `old(expr)` in `ensures` to compare against values from before the call, and `ret` to
+  refer to the return value.
+- Use the `->` implication operator for conditional guarantees; wrap complex operands in
+  parentheses.
+- Document each precondition in the item's rustdoc `# Panics` section, so that callers can see
+  it without reading the attributes.
+- Contracts complement tests; they do not replace them.
+
+```rust
+use contracts::*;
+
+/// A cursor's line position within a buffer of known length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineCursor {
+    line: usize,
+    last_line: usize,
+}
+
+#[debug_invariant(self.line <= self.last_line, "cursor line is within the buffer")]
+impl LineCursor {
+    /// Moves the cursor down by `count` lines, stopping at the last line.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `count` is zero (contract violation).
+    #[requires(count > 0, "a motion count is at least 1")]
+    #[ensures(self.line >= old(self.line), "moving down never moves up")]
+    pub fn move_down(&mut self, count: usize) {
+        self.line = self.line.saturating_add(count).min(self.last_line);
+    }
+}
+```
+
+### 7.5 Testing contracts
+
+Write a test for each important contract that proves a violation is detected:
+
+```rust
+#[test]
+#[should_panic(expected = "a motion count is at least 1")]
+fn move_down_rejects_zero_count() {
+    let mut cursor = LineCursor::default();
+    cursor.move_down(0);
+}
+```
+
+Contracts declared with `debug_*` are compiled out of release builds, and `override_log`
+converts non-`test_*` contract failures into log entries instead of panics; run contract tests
+under the default (debug) test profile without `contracts/override_log`.
+
+---
+
+## 8. Architecture Principles
+
+These principles guide how subsystems are built and how they relate to each other.
+
+### 8.1 Expected subsystems
+
+The feature list implies the following subsystems. Each is a separate module with a narrow,
+contract-guarded public interface. Create them as they are needed, not in advance.
+
+| Subsystem | Responsibility |
+|-----------|----------------|
+| Text buffer | Storage and editing of text, undo/redo history, marks |
+| Editing engine | Modes, the operator/motion/text-object grammar, counts, registers, macros |
+| Ex commands | Parsing and executing `:` commands, including regex search and substitute |
+| Rendering / UI | Terminal setup and teardown, layout of windows, tabs, and panes, drawing, input decoding |
+| Syntax highlighting | Language detection and highlighting |
+| Diff | Vimdiff-style comparison views |
+| File browser | Directory navigation and file selection pane |
+| Git | Repository status and file state |
+| LSP | Language server lifecycle and protocol |
+| Remote | SSH-backed file access and devcontainer integration |
+| AI agent | Chat pane and provider integrations |
+| Configuration | Loading and validating user settings |
+
+### 8.2 Principles
+
+- **Keep the core pure.** The text buffer, editing engine, and ex-command logic contain no
+  terminal, file-system, or network I/O. They take input and return new state or actions.
+  This makes them fast, deterministic, and testable without a terminal.
+- **Abstract side effects behind traits.** File access, process execution, the clock, and
+  network clients are reached through traits, so that local and remote (SSH, devcontainer)
+  backends can share code and tests can substitute fakes.
+- **Communicate with messages.** Long-running services (LSP, Git, SSH, AI providers) run as
+  async tasks and exchange typed messages with the editor core through channels. They never
+  mutate editor state directly.
+- **Separate input decoding from command execution.** Raw terminal events are translated into
+  editor commands, and commands are executed by the engine. Key mappings stay data, not code.
+- **Keep `main.rs` thin.** All logic lives in the library crate so it can be tested and
+  documented.
+
+### 8.3 Core technology stack
+
+These choices are settled. Use them rather than alternatives, and do not propose replacing
+them without a strong reason.
+
+| Concern | Crate | Notes |
+|---------|-------|-------|
+| Async runtime | [`tokio`](https://docs.rs/tokio) (1.x) | Rules in [§9](#9-async-and-concurrency) |
+| Terminal UI | [`ratatui`](https://docs.rs/ratatui) (0.30.x), crossterm backend | Rules in [§8.4](#84-terminal-ui-with-ratatui) |
+| Regular expressions | [`fancy-regex`](https://docs.rs/fancy-regex) (0.21.x), Perl-compatible subset only | Rules in [§10.1](#101-regular-expressions) |
+| Error types | [`thiserror`](https://docs.rs/thiserror) (2.x) | Rules in [§6.1](#61-error-handling) |
+| Design by Contract | [`contracts`](https://docs.rs/contracts) (0.6.x) | Rules in [§7](#7-design-by-contract) |
+| Text buffer | [`ropey`](https://docs.rs/ropey) (1.6.x) | Store ranges, marks, and cursors as byte offsets; convert to `ropey`'s char indices only at its API boundary. Hand rope clones (O(1)) to background work instead of sharing locks. Design: §5 |
+| Syntax highlighting | [`tree-sitter`](https://docs.rs/tree-sitter) (0.27.x) plus per-language grammar crates | Grammars are compiled in behind Cargo features; loading grammars at runtime would need `unsafe` ([§6.3](#63-unsafe-code)). Grammar crates for the languages listed in design §9.2 may be added; others need approval. Parse in a background worker. Design: §9 |
+| Configuration | [`serde`](https://docs.rs/serde) (1.x) with [`toml`](https://docs.rs/toml) (1.x) | TOML files only; reject unknown keys (`deny_unknown_fields`) and report errors with file, line, and key path. Design: §17 |
+| SSH | [`openssh`](https://docs.rs/openssh) (0.11.x) with [`openssh-sftp-client`](https://docs.rs/openssh-sftp-client) (0.15.x) | Uses the system `ssh` with native multiplexing and `KnownHosts::Strict`; file I/O over SFTP. Build remote commands with `arg` (shell-escaped), never `raw_arg` with untrusted text. Design: §10.3 |
+| AI agents | [`agent-client-protocol`](https://docs.rs/agent-client-protocol) (5.x) | `via` is an ACP client only, on stable protocol v1. Agents run in the project's environment. Design: §16 |
+
+"Design" refers to the sections of
+[`designs/initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md).
+
+Licenses: MIT or MIT/Apache-2.0 for most crates, Apache-2.0 for `agent-client-protocol`, and
+MPL-2.0 for `contracts`; all are compatible with AGPL-3.0. Versions listed are those current
+when the decision was made; use the version in `Cargo.lock` once the crate is added.
+
+### 8.4 Terminal UI with ratatui
+
+- **Rendering is a pure function of state.** ratatui is immediate-mode: each frame is drawn
+  from scratch inside `terminal.draw(|frame| ...)`. Rendering code reads editor state and
+  never mutates it, performs I/O, or awaits.
+- **Keep widgets in the UI layer.** ratatui types (`Frame`, `Buffer`, `Rect`, widgets) stay
+  in the rendering module. The text buffer, editing engine, and ex commands do not depend on
+  ratatui.
+- **Initialize with `ratatui::try_init()`**, not `ratatui::init()`, because `init()` panics on
+  failure. Call it after any other panic hooks are installed (ratatui installs a hook that
+  restores the terminal), and call `ratatui::restore()` on every exit path.
+- **Use ratatui's re-exported crossterm** (`ratatui::crossterm`) so that there is only one
+  crossterm version in the dependency tree. If the crossterm `event-stream` feature is needed
+  for async input, add `crossterm` as a direct dependency pinned to the same version ratatui
+  uses, and confirm with `cargo tree --duplicates` that only one copy is present.
+- **Redraw on demand.** Redraw when state changes or the terminal is resized, rather than on
+  a fixed fast timer.
+- **Show control characters visibly.** ratatui's string-drawing helpers silently drop control
+  characters. Convert them to a visible form (for example, Vim-style `^[`) before drawing, so
+  that file content is shown faithfully.
+- **Never write to stdout directly** while the TUI is active (no `println!`). All output goes
+  through ratatui; diagnostics go to a log file.
+
+---
+
+## 9. Async and Concurrency
+
+`via` uses [`tokio`](https://docs.rs/tokio) as its async runtime.
+
+- **The UI never blocks.** The input-and-render loop must not wait on disk, network, child
+  processes, or other slow operations. Offload them to tokio tasks and deliver results through
+  messages.
+- **Drive the main loop with `tokio::select!`** over terminal input events, messages from
+  background services, and shutdown signals.
+- **Use tokio's async APIs, not blocking ones.** Use `tokio::fs`, `tokio::process::Command`,
+  `tokio::time::sleep`, and `tokio::net` instead of their `std` equivalents. Run unavoidable
+  blocking calls and CPU-heavy background work (diffing big files, search previews and match
+  counts) with `tokio::task::spawn_blocking`. Searches that are part of a command run
+  synchronously in the core instead (see [§10.1](#101-regular-expressions)).
+- **Communicate through channels.** Use `tokio::sync::mpsc` for commands and events,
+  `oneshot` for request/response, `watch` for latest-value state, and `broadcast` for fan-out.
+  Prefer bounded channels so that a slow consumer applies backpressure.
+- **Avoid shared mutable state.** Never hold a `std::sync::Mutex` guard across an `.await`.
+  Use `tokio::sync::Mutex` only when a lock must span an `.await`; otherwise prefer message
+  passing, or a `std::sync::Mutex` held for a short, non-async critical section.
+- **Start the runtime only in the binary.** Only `main.rs` uses `#[tokio::main]`. Library
+  code receives a runtime context; it never builds its own runtime or calls `block_on`.
+- **Enable only the tokio features you need** rather than `full`.
+- Every spawned task has an owner responsible for shutting it down. Background tasks stop
+  cleanly when the editor exits; the terminal is always restored.
+- Make operations that can be interrupted by the user (search, LSP requests, AI responses)
+  cancellable and cancellation-safe.
+- Put timeouts (`tokio::time::timeout`) on all network and inter-process requests.
+- Keep CPU-bound data parallelism off the async executor threads (`spawn_blocking`, or
+  `rayon` if it is approved as a dependency).
+
+---
+
+## 10. Vim Compatibility
+
+- **Vim's documentation is the specification.** When implementing a Vim feature, match the
+  behavior described in Vim's `:help` (for example, `:help motion.txt`,
+  `:help text-objects`, `:help registers`). Cite the relevant help tag in a code comment or
+  test name.
+- **Edge cases matter.** Test counts, empty buffers, the first and last lines, empty lines,
+  multi-byte and wide characters, tabs, and line endings.
+- **Deviations are deliberate and documented.** Where `via` intentionally differs from Vim,
+  get the user's agreement, document the difference in user-facing documentation, and add a
+  test that pins the new behavior.
+- **Unicode correctness.** Cursor movement and rendering operate on grapheme clusters and
+  display width, not bytes or `char`s. Never slice a `str` at a byte offset that has not been
+  validated as a character boundary.
+
+### 10.1 Regular expressions
+
+Search (`/`, `?`), substitute (`:s`), and every other pattern-taking command use **Perl
+regular expression syntax**, restricted to the subset that
+[`fancy-regex`](https://docs.rs/fancy-regex) supports with the same meaning as Perl. This is a
+deliberate, settled deviation from Vim.
+
+- **Use Perl syntax only.** Do not implement Vim's regex dialect, "magic"/"very magic" modes,
+  or any translation layer from Vim patterns to Perl patterns.
+- **Supported syntax** is every construct that both Perl and fancy-regex accept *with the same
+  meaning*, including:
+  - literals, `.`, character classes (`[...]`, `[[:alpha:]]`), `\d \w \s \D \W \S`, Unicode
+    properties (`\p{L}`), and escapes such as `\t`, `\n`, `\e`, and `\x{263A}`;
+  - greedy, lazy (`*?`), and possessive (`*+`) quantifiers, plus `{n,m}`;
+  - anchors and assertions `^`, `$`, `\A`, `\z`, `\Z`, `\b`, `\B`, `\G`, and `\K`;
+  - capturing, non-capturing (`(?:...)`), named (`(?<name>...)`), and atomic (`(?>...)`)
+    groups;
+  - backreferences `\1`, `\g1`, and `\k<name>`;
+  - look-ahead and look-behind (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`);
+  - conditionals (`(?(1)yes|no)`), `(*FAIL)`, `\R`, `\N`, and inline flags (`(?i)`, `(?m)`,
+    `(?s)`, `(?x)`).
+- **Reject constructs whose meaning differs from Perl.** fancy-regex accepts the following
+  but gives them a different meaning than Perl does. Patterns containing them must fail
+  validation with a clear error message rather than silently behaving differently:
+
+  | Construct | fancy-regex meaning | Perl meaning |
+  |-----------|---------------------|--------------|
+  | `\h`, `\H` | hex digit / non-hex digit | horizontal whitespace / not horizontal whitespace |
+  | `\v` | vertical tab (`\x0B`) only | any vertical whitespace |
+  | `\<`, `\>` | start / end of word | literal `<` / `>` |
+  | `\u`, `\U` | Unicode code point escapes (`\u00E9`, `\U0001F600`) | case modifiers |
+  | `(?R)` | inline CRLF flag (`regex-syntax` flag `R`, if accepted by the parser) | recursive match of the whole pattern |
+  | `&&`, `--`, `~~` inside `[...]` | character class intersection, difference, symmetric difference | literal characters (Perl requires `(?[ ... ])`) |
+
+- **Reject fancy-regex-only syntax.** Constructs that are not Perl syntax are outside the
+  supported subset and fail validation: `(?P<name>...)`, `(?P=name)`, `\g<name>` / `\g<1>`
+  (subroutine calls), `(?~...)` (absent repeater), `\O`, non-Perl inline flags `(?U)` (swap
+  greediness) and `(?-u)` (disable Unicode; Perl uses `(?a)` / `(?d)` / `(?l)` instead), the
+  `regex`-crate word-boundary forms (`\b{start}`, `\b{end}`, `\b{start-half}`,
+  `\b{end-half}`), and anything enabled only by fancy-regex's Oniguruma mode (which stays
+  disabled).
+- **Perl constructs that fancy-regex lacks** (such as `\Q...\E`, `(?1)`, `(?&name)`, `\g{N}`,
+  `\k{name}`, `\V`, `\b{wb}`-style boundary types, and branch reset `(?|...)`) are already
+  rejected by the fancy-regex parser. Turn those parser errors into clear user-facing messages
+  that name the construct.
+- **Validate before compiling.** Put the subset checks in one validation function that every
+  pattern-taking command goes through. Test each rejected construct, and test that escaped
+  forms (such as `\\h`) and the same characters inside character classes are handled
+  correctly.
+- **Line anchors follow the Vim convention: `^` and `$` match at every line of the buffer.**
+  This is Perl's `/m` behavior, enabled by default.
+  - Build every pattern with `RegexBuilder::multi_line(true)` and `crlf(false)`. Buffer text
+    uses `\n` as its only line break: files with CRLF line endings have their CRs removed on
+    read and restored on write, as in Vim. A stray `\r` in a buffer is ordinary text that
+    patterns match with `\r`. Never enable `crlf(true)` on buffer text: it would make `^` and
+    `$` treat a stray `\r` as a line break, stop `.` from matching it, and make `\r$` match
+    nothing.
+  - `\A` and `\z` still anchor to the start and end of the whole buffer, and `\Z` to the end
+    before a final line break. Users who want whole-text `^`/`$` can write `(?-m)`.
+  - `.` does not match a line break (as in Vim and in Perl without `/s`). Users can opt in
+    with `(?s)`.
+  - Test anchors on buffers read from LF and CRLF files, with stray `\r` characters, empty
+    lines, and a missing final newline.
+- **Handle matching errors.** `find`, `is_match`, `captures`, and related methods return
+  `Result` because backtracking patterns can exceed the backtrack limit. Report these errors
+  to the user; never unwrap them.
+- **Bound backtracking.** Build user-supplied patterns with `RegexBuilder` and an explicit
+  `backtrack_limit`, so that a pathological pattern fails with an error instead of hanging.
+- **Report compile errors** as user-facing messages that include the pattern and the position
+  of the error.
+- **Keep the UI responsive.** Incremental-search previews, match counts, and live grep run off
+  the UI thread and are cancellable (see [§9](#9-async-and-concurrency)). Searches that are part
+  of a command (motions, ranges, `:s`, `:g`) run synchronously in the core over a cached
+  contiguous copy of the buffer; one search costs at most a linear scan plus the backtrack
+  limit, and `:s` and `:g` check for interrupts between lines. `hlsearch` searches only the
+  visible lines.
+
+#### Replacement strings
+
+Replacement strings in `:s` use the syntax of fancy-regex's default `Expander` (the same
+syntax as the `regex` crate), unchanged. Pass the user's replacement string to the expander
+as written; do not translate Perl replacement syntax.
+
+| Purpose | via (fancy-regex) | Perl |
+|---------|-------------------|------|
+| Numbered group | `$1`, `${1}` | `$1`, `${1}` |
+| Numbered group followed by a letter or `_` | `${1}x` only (`$1x` means a group named `1x`) | `${1}x` or `$1x` |
+| Numbered group followed by a digit | `${1}0` only (`$10` means group `10`) | `${1}0` only (`$10` means group `10`) |
+| Named group | `$name`, `${name}` | `$+{name}` |
+| Whole match | `$0`, `${0}` | `$&` |
+| Literal `$` | `$$` | `\$` |
+| Backslash escapes (`\n`, `\t`, `\\`) | none: `\` is copied literally | interpreted |
+| Numbered reference (other than `$0`) when the pattern has named groups | error (use the name; `$0` is still allowed) | allowed |
+| Reference to a nonexistent group | error (see below) | empty string |
+
+- **Validate replacement strings before substituting.** The expander silently expands an
+  invalid or unknown group reference to an empty string. Call
+  `Expander::default().check(template, &regex)` first and report any error to the user, so
+  that a typo never deletes text.
+- **Check separately for Perl-style replacement constructs.** `Expander::default().check`
+  rejects `$&`, `$+{name}`, and a bare `\$`, but only with a generic parse error, and it
+  **accepts** `\$1`, which expands to a literal `\` followed by group 1 (`\` is literal in
+  `Expander::default()`). Run a dedicated pre-check on the replacement template to detect
+  Perl-style constructs (`$&`, `$+{name}`, `\$`) and point users to the right form (for
+  example, "use `$0` for the whole match" or "use `$$` for a literal `$`"); users write `$$`
+  whenever they want a literal `$`.
+- **Keep these differences documented.** The table above is the source of truth. Reproduce it
+  in the rustdoc of the substitute implementation and in the user-facing help for `:s`, and
+  keep all copies in sync when behavior changes.
+- **Test every row of the table**, including the error cases.
+
+---
+
+## 11. Security
+
+`via` opens untrusted files, runs external programs, talks to remote hosts, and sends data to
+AI providers. Treat every boundary as hostile.
+
+- **Sanitize terminal output.** File contents, file names, Git output, LSP messages, and AI
+  responses can contain terminal escape sequences. Never write them to the terminal raw. All
+  output goes through ratatui, and control characters are converted to a visible form first
+  (see [§8.4](#84-terminal-ui-with-ratatui)).
+- **Run processes without a shell.** Invoke `git`, `ssh`, language servers, and other tools
+  with argument lists (`Command::new(program).args(...)`), never by building a string for
+  `sh -c`. Treat file names that begin with `-` as hostile (use `--` where the tool supports
+  it).
+- **Protect secrets.** API keys and credentials come from the environment or a user
+  configuration file, never from source code. Never log, display, or include them in error
+  messages, test fixtures, or commits.
+- **Verify remote hosts.** SSH connections verify host keys; never disable verification.
+- **Keep the AI agent supervised.** Actions proposed by the AI agent pane that modify files,
+  run commands, or send data elsewhere require explicit user confirmation.
+- **Disable code execution from file content by default.** Any modeline-like or
+  project-local configuration that can execute code must be opt-in.
+- **Write files safely.** Save via a temporary file and atomic rename, and preserve file
+  permissions, so that a crash or full disk never corrupts the user's file.
+- **Report vulnerabilities privately.** Follow [`SECURITY.md`](SECURITY.md). Do not describe
+  an unfixed vulnerability in a public issue, commit message, or pull request.
+- **Audit dependencies.** `cargo audit` must pass (see [§15](#15-verification-commands)).
+
+---
+
+## 12. Dependencies and Licensing
+
+- **Prefer mature crates to custom code.** Before writing a utility, check whether a
+  well-maintained crate already provides it (see [blessed.rs](https://blessed.rs/crates)).
+- **The core stack is pre-approved.** The crates in [§8.3](#83-core-technology-stack) can be
+  added when the first code that needs them is written.
+- **Ask before adding any other dependency.** Explain what it is for, why it is preferable to
+  the alternatives, and its license. Record the purpose of each dependency in the crate's
+  documentation.
+- **Licenses must be compatible with AGPL-3.0.** Permissive licenses (MIT, Apache-2.0,
+  BSD, ISC, Zlib, MPL-2.0) are acceptable. Flag anything else to the user.
+- **Keep the dependency tree lean.** Disable default features you do not need; avoid crates
+  that pull in large dependency trees for small gains.
+- **Respect the lock file.** All checks run with `--locked`. Change `Cargo.lock` only as a
+  deliberate result of a `Cargo.toml` change or an explicit `cargo update`, and commit it with
+  that change.
+- **Feature flags** gate optional, heavyweight functionality (for example, individual AI
+  providers or remote backends). Code behind a feature must build and pass tests with
+  `--all-features`.
+
+---
+
+## 13. Testing
+
+- **Unit tests** live in a `#[cfg(test)] mod tests` block at the bottom of the file they test.
+- **Integration tests** live in `tests/` with descriptive file names, and exercise the public
+  library API.
+- **Doctests** cover every public item's example (see [§14](#14-documentation)).
+- **Regression tests** accompany every bug fix and fail without the fix.
+- **Contract tests** verify that important contract violations are detected
+  (see [§7.5](#75-testing-contracts)).
+- **Tests are deterministic and hermetic.** They need no real terminal, network, SSH host,
+  language server, or API key. Use fakes behind the traits described in
+  [§8.2](#82-principles) and temporary directories for file-system tests.
+- **Rendering tests** draw into ratatui's `TestBackend` and assert on the resulting buffer;
+  they never need a real terminal.
+- **Async tests** use `#[tokio::test]`. Tests involving timeouts or delays use paused time
+  (`#[tokio::test(start_paused = true)]`, which requires the `test-util` feature in
+  `[dev-dependencies]`) instead of real sleeps.
+- **Regex tests** cover pathological patterns, and check that hitting the backtrack limit
+  produces an error rather than a hang.
+- **Test names describe behavior**, for example `dw_at_end_of_line_deletes_to_newline`.
+- `.unwrap()` and `.expect()` are permitted in test code. Prefer `.expect("reason")` so that
+  failures are self-explanatory, or return `Result` from the test function.
+
+---
+
+## 14. Documentation
+
+- Every public struct, enum, trait, function, method, constant, and module has a `///` (or
+  `//!` for modules) rustdoc comment.
+- Rustdoc comments include, where applicable:
+  - a one-line summary, followed by details;
+  - `# Errors`, describing each error the function can return;
+  - `# Panics`, describing contract preconditions that panic on violation;
+  - `# Safety`, for `unsafe fn`;
+  - `# Examples`, with runnable code.
+- Examples use `?`, never `unwrap()`. Use a hidden `main` that returns `Result`:
+
+  ```rust
+  /// Parses a count prefix such as `3` in `3dw`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ParseError::InvalidCount`] if `input` is not a positive integer.
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+  /// let count = via::grammar::parse_count("3")?;
+  /// assert_eq!(count, 3);
+  /// # Ok(())
+  /// # }
+  /// ```
+  pub fn parse_count(input: &str) -> Result<usize, ParseError> {
+      // ...
+  }
+  ```
+
+- Use `#[doc(hidden)]` for implementation details that must be public for technical reasons.
+- Every statement in documentation must be accurate for the current state of the system.
+  Describe what the system does; avoid statements about what it does not do.
+- When a change affects behavior described in [`README.md`](README.md), this guide, or user
+  documentation, update that documentation in the same change.
+
+---
+
+## 15. Verification Commands
+
+Run **all** of the following from the repository root before reporting a task as complete.
+Every command must succeed with no warnings.
+
+```bash
+# 1. Unit and integration tests, across all features
+cargo test --locked --all-targets --all-features
+
+# 2. Doctests (`--all-targets` does not run them). Applies once `src/lib.rs` exists;
+#    until then this command reports "no library targets found".
+cargo test --locked --doc --all-features
+
+# 3. Clippy, with warnings and unwrap/expect in production code treated as errors
+cargo clippy --locked --all-targets --all-features -- -D warnings -D clippy::unwrap_used -D clippy::expect_used
+
+# 4. Formatting
+cargo fmt -- --check
+
+# 5. Documentation, with rustdoc warnings (such as broken links) treated as errors
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+
+# 6. Dependency security audit
+cargo audit
+```
+
+Notes:
+
+- Run `cargo fmt` (without `--check`) to fix formatting, then re-run the check.
+- If a command fails for reasons unrelated to the change (for example, a new advisory for an
+  existing dependency, or no network access for `cargo audit`), report it to the user with the
+  output. Do not silence it.
+- The `pre-commit` hook runs the same checks; passing them locally keeps commits from being
+  rejected.
+
+---
+
+## 16. Git, Commits, and Pull Requests
+
+- `main` is the default branch. Work on a topic branch for anything that will become a pull
+  request.
+- Commit or push only when the user asks.
+- Write commit messages with a short imperative summary line (72 characters or fewer, for
+  example `Add word motions to the editing engine`), a blank line, and a body explaining what
+  changed and why.
+- Keep each commit focused on one logical change, and ensure it passes the verification
+  commands.
+- Never commit secrets, credentials, build output (`/target`), or editor-specific files.
+- File names must be ASCII (the `pre-commit` hook enforces this).
+- All changes are reviewed by the code owners listed in [`CODEOWNERS`](CODEOWNERS).
+- Pull request descriptions summarize the change, explain the motivation, list how it was
+  verified, and call out any intentional Vim deviations, new dependencies, or contract changes.
+- Contributions are licensed under AGPL-3.0 (see [`LICENSE`](LICENSE)). Do not copy code from
+  sources with incompatible licenses.
+
+---
+
+## 17. Pre-Submission Checklist
+
+- [ ] Read [`rust-instructions.md`](rust-instructions.md) and this guide.
+- [ ] No `.unwrap()`, `.expect()`, `panic!`, `todo!`, or unchecked indexing in production paths.
+- [ ] Errors use `thiserror` types and are propagated, not swallowed.
+- [ ] No `unsafe`, or the user approved it and it carries `// SAFETY:` comments.
+- [ ] Module-boundary functions and stateful types have contracts, with tests for important
+      violations.
+- [ ] External input is validated with `Result`, never with contracts.
+- [ ] No blocking calls on the UI or async executor threads.
+- [ ] All public items have rustdoc comments with `# Errors` / `# Panics` sections where
+      applicable and examples that use `?`.
+- [ ] All public types implement `Debug` and the other applicable standard traits.
+- [ ] New behavior has tests; bug fixes have regression tests.
+- [ ] Uses the core stack in [§8.3](#83-core-technology-stack) rather than alternatives;
+      fancy-regex match `Result`s are handled.
+- [ ] Patterns go through the Perl-subset validation in
+      [§10.1](#101-regular-expressions); no Vim regex syntax is introduced.
+- [ ] Patterns are built with `multi_line(true)` and `crlf(false)`;
+      replacement strings are validated with `Expander::default().check` and checked for
+      Perl-style constructs before substituting.
+- [ ] No new dependency outside the core stack without user approval; licenses are AGPL-3.0
+      compatible.
+- [ ] Documentation (README, this guide) reflects the change.
+- [ ] All six commands in [§15](#15-verification-commands) pass with no warnings.
+
+---
+
+## 18. Maintaining This Guide
+
+This guide is part of the codebase. Keep it accurate:
+
+- When a change establishes a new convention (the location of the crate-level error type,
+  the module layout, a testing helper), record it in the relevant section.
+- When a core crate is added to `Cargo.toml` or upgraded across a minor version, update the
+  versions in [§8.3](#83-core-technology-stack).
+- When a top-level file or directory is added, update [§3](#3-repository-layout).
+- When a verification step, hook, or tool changes, update [§4](#4-development-environment) and
+  [§15](#15-verification-commands) together.
+- Keep this guide and [`rust-instructions.md`](rust-instructions.md) consistent. If they
+  disagree, raise it with the user rather than silently choosing one.
