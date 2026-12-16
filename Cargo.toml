@@ -10,4 +10,6 @@ repository = "https://github.com/rmcnew/vied"
 rust-version = "1.97.1"
 
 [dependencies]
-contracts = "0.6.11"
+# `override_debug` compiles contracts out of every release build, so a contract violation
+# never panics outside debug and test builds (AGENTS.md §7.1, design D34).
+contracts = { version = "0.6.11", features = ["override_debug"] }

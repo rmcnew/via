@@ -52,7 +52,7 @@ These rules apply to every change. Each one is explained in more detail later in
 |---|------|---------|
 | 1 | **Zero warnings.** Code compiles cleanly; clippy runs with `-D warnings`. | [§6](#6-rust-coding-standards), [§15](#15-verification-commands) |
 | 2 | **No `.unwrap()` / `.expect()` in production code.** Propagate errors with `?`, `match`, `if let`, or combinators (enforced by clippy). | [§6.1](#61-error-handling), [§15](#15-verification-commands) |
-| 3 | **No panics in library code.** Return `Result<T, E>`. Contract violations panic only in debug/test builds; release builds use `contracts`'s `override_log` feature so violations log instead of crashing. | [§6.1](#61-error-handling), [§7](#7-design-by-contract) |
+| 3 | **No panics in library code.** Return `Result<T, E>`. Contract violations panic only in debug and test builds; the `contracts` dependency enables `override_debug`, so every release build compiles contracts out and never panics on a violation. | [§6.1](#61-error-handling), [§7](#7-design-by-contract) |
 | 4 | **Custom errors use `thiserror`.** | [§6.1](#61-error-handling) |
 | 5 | **Borrow before cloning; keep iterators lazy; minimize allocations.** | [§6.2](#62-ownership-borrowing-and-performance) |
 | 6 | **No `unsafe`** unless absolutely necessary, and then only with a `// SAFETY:` comment and explicit user approval. | [§6.3](#63-unsafe-code) |
@@ -123,9 +123,10 @@ Consequences for agents:
 | [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) | Crate manifest and locked dependency graph (edition 2024). `Cargo.lock` is committed. |
 | [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
 | [`src/main.rs`](src/main.rs) | Binary entry point. |
-| [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) | Development container definition. |
+| [`.devcontainer/`](.devcontainer/) | Development container: its definition (`devcontainer.json`), image (`Containerfile`), and configuration for Podman inside it (`containers.conf`). |
 | [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
 | [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. The current architecture is in [`initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md). |
+| [`plans/`](plans/) | Implementation plans, named `<topic>_<YYYY-MM-DD>.md`. The current plan is [`implementation_plan_2026-12-16.md`](plans/implementation_plan_2026-12-16.md). |
 | [`SECURITY.md`](SECURITY.md) | Vulnerability reporting policy. |
 | [`CODEOWNERS`](CODEOWNERS) | Required reviewers for all paths. |
 | [`LICENSE`](LICENSE) | GNU Affero General Public License v3.0 (AGPL-3.0). |
@@ -150,6 +151,17 @@ Update the table above whenever a top-level file or directory is added.
 - Development happens inside the devcontainer defined in
   [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) (Ubuntu 26.04 with
   Rust 1.97).
+- The project uses **Podman** as its container engine and **Zellij** as its terminal
+  multiplexer. Build and run the devcontainer with Podman (in VS Code, set
+  `dev.containers.dockerPath` to `podman`).
+- The devcontainer image ([`.devcontainer/Containerfile`](.devcontainer/Containerfile)) also
+  provides the programs that integration tests and manual checks use: Podman, an OpenSSH
+  server, rust-analyzer, clangd, gopls with Go, Node.js with the Dev Containers CLI, and
+  Zellij. Downloaded tools are pinned by version and SHA-256 hash; update both together.
+- The devcontainer runs privileged so that Podman can run containers inside it. Their images
+  and containers live in the `vied-podman-storage` volume. A privileged container is not an
+  isolation boundary: code run inside it (builds, tests, language servers, agents) has about
+  the same access to the host as the user who runs the container engine.
 - The crate uses **Rust edition 2024**.
 - Required cargo tools: `clippy`, `rustfmt`, and `cargo-audit` (all present in the
   devcontainer).
@@ -307,12 +319,16 @@ Contracts and `Result` serve different purposes:
 | An expected runtime condition: file not found, permission denied, server unavailable | `Result` |
 
 In debug and test builds, a contract violation panics so programming bugs fail loudly during
-development and CI. In **release builds**, enable the `contracts` crate's `override_log`
-feature so violations emit a `log::error!` entry instead of panicking, ensuring an unexpected
-contract violation never crashes the editor or discards unsaved buffers. Because execution
-continues after logging in release builds, contracts still represent programming bugs only—never
-use them to validate untrusted external input, and always return `Result` for anything that can
-happen at runtime in a correct program.
+development and CI. **Release builds never check contracts**: `Cargo.toml` declares the
+`contracts` dependency with its `override_debug` feature
+(see [§7.3](#73-choosing-the-contract-mode)), so every release build compiles the checks out,
+however it is built (`cargo build --release`, `cargo install`, packaging), and a contract
+violation can never crash the editor or discard unsaved buffers. Because a violated contract
+goes unnoticed in release builds, a function whose body would then panic or corrupt data (for
+example, by indexing out of range) repeats the cheap check in its body, logs the violation, and
+returns an error or clamps. Contracts represent programming bugs only: never use them to
+validate untrusted external input, and always return `Result` for anything that can happen at
+runtime in a correct program.
 
 ### 7.2 Where to apply contracts
 
@@ -340,16 +356,20 @@ happen at runtime in a correct program.
 
 | Attribute | Checked in | Use for |
 |-----------|-----------|---------|
-| `requires` / `ensures` / `invariant` | All builds (panics in debug/test; logs via `override_log` in release builds) | Cheap checks at module boundaries |
-| `debug_requires` / `debug_ensures` / `debug_invariant` | Debug builds (compiled out of release builds) | Checks on hot paths (per keystroke or per frame) or checks costing more than O(1) |
-| `test_requires` / `test_ensures` / `test_invariant` | `cfg(test)` only (unaffected by `override_log`) | Expensive checks, such as comparing against a slow but obviously correct reference implementation |
+| `requires` / `ensures` / `invariant` | Debug and test builds, where a violation panics; compiled out of release builds | Checks at module boundaries, including hot paths, that cost no more than the function they guard |
+| `test_requires` / `test_ensures` / `test_invariant` | `cfg(test)` only | Expensive checks, such as comparing against a slow but obviously correct reference implementation |
 
-Release builds enable `contracts/override_log` (for example,
-`cargo build --release --features contracts/override_log`), which emits `log::error!` instead
-of panicking and requires the `log` crate as a dependency once logging is wired up. Pass
-`--features contracts/override_log` for release builds rather than enabling it via a crate
-feature included in `--all-features`, so `cargo test --all-features` keeps panicking assertions
-active for contract tests.
+`Cargo.toml` declares `contracts` with its `override_debug` feature, which turns every
+non-`test_*` contract into a `debug_assert!`. The `debug_*` attributes therefore behave exactly
+like the plain ones; use the plain forms. Keep `override_debug` in `Cargo.toml` rather than in
+build commands, so that no release build can panic on a contract violation whatever flags it
+uses; adding `override_log` would have no effect, because `override_debug` takes precedence.
+
+The macro evaluates `old(...)` expressions in every build, including release builds, even when
+the contract itself is compiled out. Keep them cheap, or wrap a contract whose `old(...)` is
+costly in `cfg_attr`: `#[cfg_attr(debug_assertions, ensures(...))]`, or
+`#[cfg_attr(test, test_ensures(...))]` for a test-only contract. A helper function used only
+inside a wrapped contract carries the same `cfg`, or it is dead code in other builds.
 
 Import the attributes with `use contracts::*;`.
 
@@ -370,8 +390,8 @@ For a free function with both pre- and postconditions, prefer the combined
   refer to the return value.
 - Use the `->` implication operator for conditional guarantees; wrap complex operands in
   parentheses.
-- Document each precondition in the item's rustdoc `# Panics` section, so that callers can see
-  it without reading the attributes.
+- Document each precondition in the item's rustdoc `# Panics` section (a violation panics in
+  debug and test builds), so that callers can see it without reading the attributes.
 - Contracts complement tests; they do not replace them.
 
 ```rust
@@ -384,13 +404,13 @@ pub struct LineCursor {
     last_line: usize,
 }
 
-#[debug_invariant(self.line <= self.last_line, "cursor line is within the buffer")]
+#[invariant(self.line <= self.last_line, "cursor line is within the buffer")]
 impl LineCursor {
     /// Moves the cursor down by `count` lines, stopping at the last line.
     ///
     /// # Panics
     ///
-    /// Panics if `count` is zero (contract violation).
+    /// Panics in debug and test builds if `count` is zero (contract violation).
     #[requires(count > 0, "a motion count is at least 1")]
     #[ensures(self.line >= old(self.line), "moving down never moves up")]
     pub fn move_down(&mut self, count: usize) {
@@ -405,6 +425,7 @@ Write a test for each important contract that proves a violation is detected:
 
 ```rust
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "contracts are checked only with debug assertions")]
 #[should_panic(expected = "a motion count is at least 1")]
 fn move_down_rejects_zero_count() {
     let mut cursor = LineCursor::default();
@@ -412,9 +433,9 @@ fn move_down_rejects_zero_count() {
 }
 ```
 
-Contracts declared with `debug_*` are compiled out of release builds, and `override_log`
-converts non-`test_*` contract failures into log entries instead of panics; run contract tests
-under the default (debug) test profile without `contracts/override_log`.
+Contracts are checked only when debug assertions are on, so contract tests run under the
+default (debug) test profile. The `ignore` attribute makes `cargo test --release` skip them
+instead of reporting failures.
 
 ---
 

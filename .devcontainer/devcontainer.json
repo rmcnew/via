@@ -1,4 +1,14 @@
 {
     "name": "Ubuntu 26.04 Rust 1.97 DevContainer",
-    "image": "ghcr.io/canonical/ubuntu-26.04-rust-1.97-devcontainer:latest"
+    "build": {
+        "dockerfile": "Containerfile"
+    },
+    "privileged": true,
+    "mounts": [
+        {
+            "source": "vied-podman-storage",
+            "target": "/var/lib/containers",
+            "type": "volume"
+        }
+    ]
 }

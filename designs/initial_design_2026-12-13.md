@@ -152,8 +152,8 @@ by default.
 ## 2. Decision Summary
 
 **Decided** items were confirmed by the maintainer (in `AGENTS.md` or during design reviews
-on 2026-12-13 and 2026-12-14). **Proposed** items are recommendations made by this document;
-they stand unless changed during review. Items still needing a decision are listed in
+on 2026-12-13, 2026-12-14, and 2026-12-16). **Proposed** items are recommendations made by this
+document; they stand unless changed during review. Items still needing a decision are listed in
 [§27](#27-open-questions).
 
 | # | Area | Decision | Status |
@@ -191,11 +191,14 @@ they stand unless changed during review. Items still needing a decision are list
 | D31 | Crate layout | One library crate plus a thin binary, per `AGENTS.md` §3 | Proposed |
 | D32 | Line endings in memory | LF is the only line break in buffer text; CRLF files get their CRs back on write; a stray `\r` is ordinary text | Decided |
 | D33 | Binary files and hex mode | `binary` option in 1.0; hex editing mode in a 1.x release | Decided |
-| D34 | Contracts in release builds | `contracts/override_log`: violations are logged, so boundaries also fail safely | Decided (`AGENTS.md` §7.1) |
+| D34 | Contracts in release builds | `contracts` is declared with `override_debug`: contracts panic in debug and test builds and are compiled out of every release build, however it is built; boundaries that could crash or corrupt data check in their bodies and fail safely | Decided (`AGENTS.md` §7.1) |
 | D35 | Effect dispatch | The event loop never awaits a service: `watch` channels for latest-wins work, `try_send` with overflow policies for ordered streams | Proposed |
 | D36 | Search execution | Searches that are part of a command run synchronously in the core; previews and counts run in background workers | Proposed |
 | D37 | Stable hashing | BLAKE3 (`blake3` crate) for content fingerprints and persistent file names | Proposed |
 | D38 | Sensitive paths | A skip list (temporary and shared-memory directories) for undo files and history; recovery data for those paths stays in the runtime directory | Proposed |
+| D39 | Container engine | Podman by default; Docker configurable | Decided |
+| D40 | Terminal multiplexers | Zellij is the primary multiplexer; tmux is also supported (OSC 52 clipboard output, [§6.5](#65-registers-and-clipboard)) | Decided |
+| D41 | Matches spanning lines | A match that starts in a substitution's range may extend at most a bounded look-ahead (default 64 MiB) past it; the search cache is kept current in place and has a total memory limit | Decided |
 
 ---
 
@@ -277,7 +280,7 @@ flowchart LR
     term <--> vied[vied process]
     vied <--> lfs[(Local file system)]
     vied <-->|ssh mux + SFTP| ssh[SSH hosts]
-    vied <-->|docker or podman exec| ctr[Containers]
+    vied <-->|podman or docker exec| ctr[Containers]
     vied <-->|devcontainer CLI| dcli[devcontainer up]
     vied <-->|JSON-RPC over stdio| lsp[Language servers]
     vied <-->|CLI| git[git]
@@ -287,7 +290,8 @@ flowchart LR
 
 Language servers, `git`, grep/make jobs, and ACP agents are child processes. Each runs in the
 environment of the project it serves: locally, on the SSH host (through the multiplexed SSH
-connection), or inside the container (through `docker exec`/`podman exec`).
+connection), or inside the container (through `podman exec`, or `docker exec` with the Docker
+engine).
 
 ### 4.2 Layers
 
@@ -631,7 +635,7 @@ impl Buffer {
     /// # Panics
     ///
     /// Panics in debug and test builds if the precondition is violated (contract
-    /// violation); release builds log the violation and return the error instead.
+    /// violation); release builds do not check contracts and return the error instead.
     #[requires(
         transaction.is_well_formed(&self.text),
         "edits are sorted, disjoint, in bounds, and on character boundaries"
@@ -652,12 +656,12 @@ impl Buffer {
 `Transaction::is_well_formed` checks that the edits are sorted and disjoint, that every range
 lies within the text, and that every range endpoint is a UTF-8 character boundary of the rope.
 
-**Release-resilient boundaries** (D34). Release builds log contract violations instead of
-panicking (`AGENTS.md` §7.1), so execution continues past a violated precondition. A function
-whose violated precondition would otherwise panic inside a dependency (such as out-of-range
-indexing in `ropey`) or corrupt data repeats the check in its body and fails safely, as `apply`
-does above. This applies only to cheap checks; expensive checks stay in `debug_*` and `test_*`
-contracts.
+**Release-resilient boundaries** (D34). Release builds do not check contracts
+(`AGENTS.md` §7.1), so execution continues past a violated precondition. A function whose
+violated precondition would otherwise panic inside a dependency (such as out-of-range indexing
+in `ropey`) or corrupt data repeats the check in its body and fails safely, as `apply` does
+above; the error is logged and, where it affects the user, reported ([§20](#20-error-handling)).
+This applies only to cheap checks; expensive checks stay in `test_*` contracts.
 
 A transaction that comes from outside the core (an LSP workspace edit, an agent write) is
 validated and converted to a `Transaction` first; invalid input becomes an error, never a
@@ -966,9 +970,11 @@ OSC 52 output follows the terminal-output rule in `AGENTS.md` §8.4: `core::regi
 records the request; the UI layer queues the escape sequence and writes it through the ratatui
 backend between frames. Payloads larger than a configurable limit (default 100,000 bytes after
 base64 encoding, because many terminals and multiplexers drop larger ones) are not sent, and a
-message says so. Inside tmux (`TMUX` set), vied sends the plain sequence, which tmux forwards
-when its `set-clipboard` option is `on`; configuration can instead wrap it in tmux's DCS
-passthrough for setups that use `allow-passthrough`.
+message says so. Inside Zellij (`ZELLIJ` set), vied sends the plain sequence, which needs no
+configuration because Zellij accepts OSC 52 writes from programs in its panes. Inside tmux
+(`TMUX` set), vied sends the plain sequence, which tmux forwards when its `set-clipboard` option
+is `on`; configuration can instead wrap it in tmux's DCS passthrough for setups that use
+`allow-passthrough`.
 
 The `clipboard` option (`unnamed`, `unnamedplus`) works as in
 Vim. The `=` expression register is not available, because vied has no expression language.
@@ -1040,6 +1046,7 @@ compatibility (D27):
 | `errorformat` | Scanf-like format strings | Regex patterns with named groups ([§15](#15-quickfix-grep-and-make)) |
 | `%` in shell commands | Inserted unquoted | Inserted shell-quoted ([§7.6](#76-shell-commands-and-filters)) |
 | `:help` | Vim's documentation | vied's own documentation |
+| Matches spanning lines in `:s` | Any length | At most `search.lookahead` bytes (default 64 MiB) past the end of the range ([§7.5](#75-substitute-and-global)) |
 | Folding | Available | Deferred beyond 1.0 |
 
 Each deviation is documented in vied's user-facing help as it is implemented.
@@ -1105,14 +1112,16 @@ Patterns follow `AGENTS.md` §10.1. The pipeline:
    override per pattern.
 3. **Cache** compiled patterns by text and flags.
 
-**Execution** (D36). fancy-regex searches contiguous text (`str` or bytes), but buffers are
-ropes. Each buffer therefore has a search text cache: a contiguous `String` copy of its text,
-built lazily at the first search after a change, reused until the next change, and dropped
-when idle. The memory cost is one extra copy of each recently searched buffer. Building it is a
-memory copy that took about 60 ms for a 100 MiB buffer in a measurement on the development
-container, so the first search after an edit in a very large buffer can exceed the 16 ms frame
-budget of NFR-1. That is acceptable for an explicit search command; if measurements show it
-matters, the cache can be updated incrementally from change sets instead of rebuilt.
+**Execution** (D36, D41). fancy-regex searches contiguous text (`str` or bytes), but buffers
+are ropes. Each buffer therefore has a search text cache: a contiguous copy of its text, built
+lazily at the first search and then kept current in place from each change set (as a gap
+buffer) instead of being rebuilt, so that commands that search after every edit (`:g`,
+`:normal`, macros) take linear time. Building the cache is a memory copy that took about 60 ms
+for a 100 MiB buffer in a measurement on the development container, so the first search in a
+very large buffer can exceed the 16 ms frame budget of NFR-1; that is acceptable for an
+explicit search command. Caches are dropped when idle, and all caches together stay under
+`search.cache_limit` (default 256 MiB): the least recently used are dropped first, and a buffer
+larger than the limit gets a cache only for the duration of one command.
 
 - **Searches inside commands run synchronously in the core:** `/`, `?`, `n`, `N`, `*`, and `#`
   as motions and after operators (`d/foo<CR>`, `c3n`), pattern addresses in ranges
@@ -1141,8 +1150,13 @@ pattern and position; they never panic.
   which `Expander::default().check` accepts and would expand to a literal `\` followed by
   group 1. Then `Expander::default().check(template, &regex)` rejects references to unknown
   groups.
-- Because patterns can span lines, a substitution runs over the contiguous text of the range.
-  Without `g`, only the first match starting on each line is replaced, matching Vim.
+- Because patterns can span lines, a match that starts in the range may extend past its end,
+  as in Vim, by up to `search.lookahead` bytes (default 64 MiB), which covers nearly every
+  buffer; longer matches are not found (D41, a documented deviation,
+  [§6.8](#68-documented-deviations-from-vim)). The bound keeps each substitution from scanning
+  to the end of the buffer, and the substitutions of one command (such as `:g/pat/s/a/b/`) do
+  not rescan text that an earlier one already searched, so they take linear time. Without `g`,
+  only the first match starting on each line is replaced, matching Vim.
 - **Confirm mode** (`c`) highlights each match and asks `y/n/a/q/l/<C-e>/<C-y>`.
 - All replacements of one command form a single transaction and undo step.
 - `:g/{pattern}/{command}` and `:v` first mark matching lines, then run the command (default
@@ -1157,7 +1171,8 @@ pattern and position; they never panic.
 - `:!{cmd}` and `:sh` hand the terminal to the command ([§8.5](#85-terminal-features)), as
   Vim does. In a
   remote environment, they run through an interactive SSH session (`ssh -t` over the
-  multiplexed connection) or `docker exec -it`.
+  multiplexed connection) or the container engine's `exec -it` (`podman exec -it` by
+  default).
 - `:{range}!{filter}`, `:r !{cmd}`, and `:w !{cmd}` run without a terminal, with captured
   input and output, cancellable with `<C-c>`; filter output replaces the range in one undo step.
 - Shell commands are the one place where vied runs text through a shell, because the user wrote
@@ -1269,8 +1284,8 @@ at most once per frame interval.
 | Terminal title | `title` option |
 | OSC 52 | Clipboard over SSH |
 
-**Handing the terminal to another program** (`:!`, `:sh`, interactive SSH or
-`docker exec -it` sessions, agent authentication that needs the terminal, and `<C-z>`):
+**Handing the terminal to another program** (`:!`, `:sh`, interactive SSH or container
+(`podman exec -it`) sessions, agent authentication that needs the terminal, and `<C-z>`):
 
 1. Stop the terminal input task, which drops crossterm's `EventStream`. Its background thread
    would otherwise keep reading the terminal and steal the child's input.
@@ -1299,9 +1314,9 @@ extensions > shebang line > plain text. Modelines are not used for detection by 
   feature, with a default set enabled. Loading grammars from shared libraries at runtime would
   require `unsafe` code, which `AGENTS.md` §6.3 prohibits without approval.
 - **Proposed initial grammar set:** Rust, C, C++, Python, JavaScript, TypeScript and TSX, Go,
-  Java, Bash, JSON, TOML, YAML, Markdown (block and inline), HTML, CSS, Lua, Make, Dockerfile,
-  diff, and Git commit messages. Each must have a maintained crate compatible with the
-  tree-sitter version in use; the final list is confirmed during M3.
+  Java, Bash, JSON, TOML, YAML, Markdown (block and inline), HTML, CSS, Lua, Make, Dockerfile
+  (including `Containerfile`), diff, and Git commit messages. Each must have a maintained crate
+  compatible with the tree-sitter version in use; the final list is confirmed during M3.
 - **Queries** (`highlights.scm`, `injections.scm`, `locals.scm`) come from the grammar crates
   where they ship them; otherwise they are vendored under `runtime/queries/<language>/` and
   embedded with `include_str!`.
@@ -1425,11 +1440,11 @@ in that environment.
 | Aspect | Design |
 |--------|--------|
 | Discovery | `.devcontainer/devcontainer.json`, `.devcontainer.json`, or `.devcontainer/<name>/devcontainer.json` in the project root (local projects in 1.0). |
-| Starting | `:Container up` runs `devcontainer up --workspace-folder <dir>` with the official Dev Containers CLI when it is installed, streams its log to a progress view, and reads the resulting JSON (container ID, remote user, remote workspace folder). If the CLI is missing, vied shows how to install it; attaching still works. |
+| Starting | `:Container up` runs `devcontainer up --workspace-folder <dir> --docker-path <engine>` with the official Dev Containers CLI when it is installed, so that the CLI uses the configured engine; it streams its log to a progress view, and reads the resulting JSON (container ID, remote user, remote workspace folder). If the CLI is missing, vied shows how to install it; attaching still works. |
 | Attaching | `:Container attach` lists running containers (devcontainers are recognized by the labels the CLI sets, such as `devcontainer.local_folder`) and opens a tab inside the chosen one. |
-| Engine | The `docker` CLI by default; `podman` configurable. Using the CLI respects the user's engine configuration and contexts. |
-| Processes | `docker exec -i [-u <user>] [-w <dir>] [-e K=V] <container> <argv...>`; arguments are passed directly, without a shell. |
-| Files | Inside a bind mount (from `docker inspect`), vied reads through the host path, which is fast and supports watching. It writes through the host path only when the file's host owner is the current user and the directory is writable on the host; otherwise (for example with rootless engines, or a `remoteUser` whose ID differs) it writes inside the container as the remote user, so ownership and permissions stay correct. Paths outside bind mounts use `exec` with POSIX tools (see below), passing paths as positional parameters (for example `sh -c 'cat > "$1"' sh <path>`), never interpolated into script text. |
+| Engine | The `podman` CLI by default (D39); `docker` configurable. Using the CLI respects the user's engine configuration (Podman connections, Docker contexts). |
+| Processes | `podman exec -i [-u <user>] [-w <dir>] [-e K=V] <container> <argv...>` (the same with `docker`); arguments are passed directly, without a shell. |
+| Files | Inside a bind mount (from `podman inspect`), vied reads through the host path, which is fast and supports watching. It writes through the host path only when the file's host owner is the current user and the directory is writable on the host; otherwise (for example with rootless engines, or a `remoteUser` whose ID differs) it writes inside the container as the remote user, so ownership and permissions stay correct. Paths outside bind mounts use `exec` with POSIX tools (see below), passing paths as positional parameters (for example `sh -c 'cat > "$1"' sh <path>`), never interpolated into script text. |
 | Path translation | Paths inside the container are the canonical paths for language servers, Git, and agents; host paths are used only for local I/O shortcuts. |
 
 **Container requirements.** Bind-mounted paths need nothing in the container beyond what the
@@ -1844,8 +1859,9 @@ trust the project.
 | `[agents.<name>]` | Command, arguments, environment variables, review policy |
 | `[git]` | Enable signs, blame display |
 | `[grep]`, `[make]` | Programs and error formats |
+| `[search]` | Total search-cache memory (`cache_limit`), look-ahead for matches that span lines (`lookahead`) |
 | `[remote]` | Idle disconnect timeout, polling interval |
-| `[container]` | Engine (`docker` or `podman`), `devcontainer` CLI path |
+| `[container]` | Engine (`podman`, the default, or `docker`), `devcontainer` CLI path |
 | `[files]` | Recovery journal sync interval, large-file limits, binary detection |
 | `[persist]` | Persistence skip list, register persistence |
 | `[log]` | Log level |
@@ -1901,10 +1917,9 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
 
 - `tracing` with `tracing-appender` writes rotating logs to the state directory. The level comes
   from configuration, `--log-level`, or the `VIED_LOG` environment variable (default `warn`).
-- Release builds enable `contracts/override_log` (`AGENTS.md` §7.1), which reports contract
-  violations through the `log` crate. vied depends on `log` and keeps `tracing-subscriber`'s
-  default `tracing-log` feature, so initializing the subscriber with `try_init()` also installs
-  the `log`-to-`tracing` bridge, and contract violations reach the log file.
+- Contracts panic in debug builds and are compiled out of release builds (D34), so contract
+  violations do not reach the log; a boundary that detects a violated precondition in its body
+  logs it ([§5.3](#53-edits-transactions-and-change-sets)).
 - User-facing messages go to the message area and `:messages`, not the log, and vice versa.
 - Logs never contain file contents, credentials, or agent conversation text at default levels;
   traces that include them require the `trace` level.
@@ -1925,10 +1940,10 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
   last change`), and otherwise use a `vied:` prefix with the failing operation, its target, and
   the cause.
 - Contract violations are bugs. In debug and test builds they panic, and the panic hook
-  writes recovery data first ([§5.7](#57-crash-recovery)). In release builds they are logged
-  (`override_log`, D34) and execution continues, so module boundaries also fail safely where a
-  violation could otherwise crash the editor or corrupt data
-  ([§5.3](#53-edits-transactions-and-change-sets)).
+  writes recovery data first ([§5.7](#57-crash-recovery)). Release builds compile contracts out
+  (D34), so a violation never crashes the editor; module boundaries where a violated
+  precondition could otherwise crash the editor or corrupt data check it in their bodies and
+  fail safely ([§5.3](#53-edits-transactions-and-change-sets)).
 
 ---
 
@@ -2081,7 +2096,6 @@ The core stack (`AGENTS.md` §8.3) is approved. Crates marked **proposed** need 
 | `clap` | 4.x | MIT / Apache-2.0 | Command-line arguments | Proposed |
 | `tracing`, `tracing-appender`, `tracing-subscriber` (default features, including `tracing-log`) | 0.1.x / 0.2.x / 0.3.x | MIT | Logging, and the bridge from `log` | Proposed |
 | `futures` | 0.3.x | MIT / Apache-2.0 | `BoxFuture`, stream utilities | Proposed |
-| `log` | 0.4.x | MIT / Apache-2.0 | Receives contract violations in release builds (`override_log`, D34) | Proposed (required by D34) |
 | `bytes` | 1.x | MIT | Chunks in environment streams | Proposed |
 | `blake3` | 1.x | CC0-1.0 / Apache-2.0 | Stable content hashes and file names (D37) | Proposed |
 | `tokio-util` | 0.7.x | MIT | Cancellation tokens, codecs | Proposed |
@@ -2129,7 +2143,7 @@ The hex editing mode (D33) follows in a 1.x release.
 | Risk | Impact | Mitigation |
 |------|--------|------------|
 | Vim compatibility is large and subtle | Users hit surprising differences | Vim differential tests from M1; documented deviations; prioritize the most-used commands. |
-| Searching requires contiguous text (fancy-regex has no rope input) | Memory for one extra copy of each recently searched large buffer; the first search after an edit copies the text (about 60 ms for 100 MiB) | Lazy per-revision cache dropped when idle; viewport-only `hlsearch` ([§7.4](#74-search)); revisit if a chunked regex input becomes available. |
+| Searching requires contiguous text (fancy-regex has no rope input) | Memory for one extra copy of each recently searched buffer; the first search in a large buffer copies the text (about 60 ms for 100 MiB) | Cache kept current in place and capped in total size (D41); viewport-only `hlsearch` ([§7.4](#74-search)); revisit if a chunked regex input becomes available. |
 | tree-sitter grammar crates lag behind tree-sitter releases | Some languages unavailable | Pin tree-sitter to the version most grammars support; vendor grammars when needed. |
 | Agents bypass ACP file access and use their own tools | Agents may read stale disk contents or write files directly | Run agents in the project environment (D24); document that agent-side tools act on disk; review buffer changes; prefer agents that use client file access. |
 | Antigravity terms of service for third-party clients | Preset may be disallowed | Confirm terms before shipping the preset; presets are configuration and can be changed without code changes. |
@@ -2266,7 +2280,7 @@ name = "mytool"
 pattern = '^(?<file>[^:]+):(?<line>\d+): (?<type>error|warning): (?<message>.*)$'
 
 [container]
-engine = "podman"
+engine = "docker"          # default: "podman"
 
 [remote]
 idle_disconnect_minutes = 30
@@ -2295,4 +2309,4 @@ idle_disconnect_minutes = 30
 |------|---------|
 | 2026-12-13 | Initial draft. |
 | 2026-12-14 | Revised after design review. Decided: LF-only buffer text with `crlf(false)` searches (D32); `binary` option in 1.0, hex mode in 1.x (D33); agent edits saved to disk and rejectable (D25, [§16.5](#165-reviewing-agent-changes)); edit journal for crash recovery (D26, [§5.7](#57-crash-recovery)); one trust decision per project covering language servers, with config approval tied to its hash (D29, [§17.1](#171-files-and-precedence)); `mouse=nvi`. Added: release-mode contracts and fail-safe boundaries (D34, [§5.3](#53-edits-transactions-and-change-sets)); non-blocking dispatch and interruptible long-running commands ([§4.7](#47-dispatch-and-backpressure), [§4.8](#48-long-running-commands-and-interrupts)); synchronous command searches (D36, [§7.4](#74-search)); recovery registry for the panic hook; terminal handoff that stops the input reader ([§8.5](#85-terminal-features)); streaming environment I/O and container requirements ([§10.1](#101-the-environment-abstraction), [§10.4](#104-devcontainer-environment)); two-stage configuration validation ([§17.3](#173-validation)); persistence skip list (D38, [§18](#18-persistent-state)); OSC 52 output rules ([§6.5](#65-registers-and-clipboard)); character-boundary checks and blockwise edits across wide characters ([§5.3](#53-edits-transactions-and-change-sets), [§6.4](#64-command-catalog)); `log`, `bytes`, and `blake3` dependencies; self-hosting checkpoint ([§25](#25-roadmap)). |
-| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). |
+| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). Decided: Podman as the default container engine, with Docker configurable (D39, [§10.4](#104-devcontainer-environment)); Zellij as the primary terminal multiplexer, with tmux still supported (D40, [§6.5](#65-registers-and-clipboard)). Revised D34: `contracts` is declared with `override_debug`, so contracts panic in debug and test builds and are compiled out of every release build, replacing `override_log`; removed the `log` dependency. Decided D41: a bounded look-ahead for matches that span lines, and a search cache kept current in place with a total memory limit ([§7.4](#74-search), [§7.5](#75-substitute-and-global)). |
