@@ -34,6 +34,10 @@ impl ManualClock {
     /// Moves the clock forward by `by` (saturating at the maximum representable time).
     pub fn advance(&self, by: Duration) {
         let step = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        // `fetch_update` is deprecated in favor of `try_update`, which is not available at the
+        // current MSRV (1.97.1). Convert this call to `try_update` and remove the `allow` when
+        // the MSRV is updated to Rust 1.99.1 or later.
+        #[allow(deprecated)]
         let _ = self
             .nanos
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
