@@ -214,7 +214,7 @@ Asking for each batch before its milestone starts keeps phases from stalling.
 
 | Batch | Before | Crates | Notes |
 |-------|--------|--------|-------|
-| B1 | M0.2 | `clap`, `tracing`, `tracing-subscriber`, `tracing-appender`, `etcetera`, `futures`, `bytes`, `tokio-util`, `slotmap`, `unicode-segmentation`, `unicode-width`, `crossterm` (feature `event-stream`, ratatui's version); dev: `tempfile`, `insta`, `proptest`, a pseudo-terminal crate | The pseudo-terminal crate (for example `portable-pty` or `expectrl`) is not in design §24.2 (G11). |
+| B1 | M0.2 | `clap`, `tracing`, `tracing-subscriber`, `tracing-appender`, `etcetera`, `futures`, `bytes`, `tokio-util`, `slotmap`, `unicode-segmentation`, `unicode-width`, `crossterm` (feature `event-stream`, ratatui's version); dev: `tempfile`, `insta`, `proptest`, a pseudo-terminal crate | Approved 2026-12-16, with `portable-pty` as the pseudo-terminal crate. `etcetera` turned out not to be needed: it reads the process environment directly, so `app::paths` resolves the XDG directories from an injected lookup instead. |
 | B2 | M1.1 | `encoding_rs`, `blake3`, `serde_json`, `notify`, `arboard`, `nix`; dev: a benchmark crate | Besides suspend, `nix` provides advisory locks (G8, M2.11), `openat` with `O_NOFOLLOW` (G22), and peer credentials (G23). Design §22 leaves the benchmark crate open (for example `criterion` or `divan`). |
 | B3 | M2.10 | A shell-quoting crate, such as `shlex` | Not in design §24.2 (G11); a small, well-tested function is the alternative. |
 | B4 | M3.0 | `nucleo`, `ignore`, and any grammar crate beyond design §9.2's list | Grammar crates for the design §9.2 languages are approved. |
@@ -259,7 +259,8 @@ Asking for each batch before its milestone starts keeps phases from stalling.
 | M8.0 | Where agents run; agent credentials; Node.js for Claude; Antigravity terms; path confinement | D24, Q2, Q12, design §26, G20 | As proposed in design §27 and in G20 |
 | M9.1 | Undo file format | Q5 | Versioned JSON |
 
-Q11 (`:source`) stays deferred. Decided on 2026-12-16: G9 (design D34: contracts are compiled
+Q11 (`:source`) stays deferred. Decided on 2026-12-16 for M0, as proposed: A1–A9, D31, D35, G1,
+G2, G3, G4, G15, and G17. Also decided on 2026-12-16: G9 (design D34: contracts are compiled
 out of every release build) and G19 (design D41: bounded look-ahead for matches that span
 lines).
 
@@ -269,7 +270,7 @@ lines).
 |-------|-------------------------------------------------------------------------------|
 | M0.1 | Add `cargo test --locked --doc --all-features` (AGENTS §15 step 2; the workflow does not run doctests today). Run the job on macOS as well as Ubuntu (NFR-8). Add a release build: `cargo build --release --locked`. |
 | M0.7 | Fail if `cargo tree --locked --duplicates` lists `crossterm` (AGENTS §8.4). |
-| M0.8 | Release-mode smoke test: `cargo test --release --locked --features test-util --test release_contracts`. The test calls a `test-util` function guarded by `#[requires]` with input that violates the contract and checks that, with contracts compiled out (D34), the function's own check returns an error instead of panicking. |
+| M0.8 | Release-mode smoke test: `cargo test --release --locked --test release_contracts`. The test calls functions guarded by `#[requires]` with input that violates their contracts and checks that their own checks return errors instead of panicking (contracts are compiled out of release builds, D34). It needs no `test-util` feature; in debug builds the file compiles to no tests. |
 | M1.3 | Install `vim`; the Vim differential tests fail in CI when `vim` is missing. |
 | M1.13 | Optional scheduled benchmark job (`--all-targets` already builds the benchmarks). |
 | M3.0 | Confirm the C/C++ toolchain on both runners; cache grammar builds. |
@@ -287,6 +288,25 @@ configuration, reads a local file through the `Environment` abstraction, display
 scrolls, and exits cleanly, restoring the terminal even after a panic.
 
 **Before starting:** batch B1 approved; A1–A9 accepted or rejected; D31 confirmed.
+
+**Status:** done on 2026-12-16. Notes on the implementation, recorded in the design where they
+change it:
+
+- `EnvId`, `EnvPath`, and `Location` live in `core::location`, and the `Clock` in
+  `core::clock`, because the core needs them and may not depend on services (design §4.5).
+- The XDG directories are resolved by `app::paths` rather than `etcetera` (see B1).
+- The log file is opened by vied with mode 0600 and rotated by size at startup;
+  `tracing-appender` provides only the non-blocking writer, because its rolling appender cannot
+  set file modes (design §19).
+- The cursor rule of M0.3 is a postcondition of `Editor::handle`, the core's entry point,
+  rather than an invariant on the window type, which does not hold the text.
+- Scrolling commands keep the cursor within the window and its `scrolloff` margins instead of
+  scrolling back to the cursor, as Vim's `cursor_correct()` does; the exact behavior near the
+  ends of the buffer is pinned against real Vim by the differential tests in M1.3.
+- An error message stays visible until a key is pressed, so that configuration errors found
+  at startup are not replaced at once by the file's load message.
+- The pseudo-terminal harness rebuilds the screen from the output stream (ratatui writes only
+  changed cells), and tests check what is on screen.
 
 | Phase | Title | Size | Requires |
 |-------|-------|------|----------|
@@ -2062,3 +2082,4 @@ design document (or in `AGENTS.md`, where noted).
 | 2026-12-16 | Podman as the container engine and Zellij as the terminal multiplexer; the devcontainer gained the tools for integration tests (G10 resolved). |
 | 2026-12-16 | Revised after the plan review. Added A10 (contract cost, verified against `contracts` 0.6.11), A11 (no second read when decoding falls back), A12 (no automatic `git` in untrusted projects, verified with git 2.53), and A13 (live grep without a shell). Added G19–G29 (search-cache limits, path confinement, project configuration limits, container links, askpass hardening, name validation, terminal title, skip-list gaps, unencodable characters, stream limits, LSP resource operations) and revised G5, G8, G9, G11, G12, and G13. Strengthened panic-hook ordering, save-failure handling, journal-failure reporting, recovery ownership, state-file locking, the test-fake convention, release-resilient contract boundaries (§3.1), and the layering test. Fixed the prerequisites of M0.9 and M1.11. |
 | 2026-12-16 | Decided G9 (design D34: `contracts` is declared with `override_debug`, so no release build panics on a contract violation; `override_log` and the `log` dependency, with its approval batch, dropped) and G19 (design D41: a 64 MiB look-ahead for matches that span lines, a search cache kept current in place, and linear `:g` with `:s`; spike S10 added). A10 reduced to costly `old()` expressions and recorded in AGENTS §7.3. |
+| 2026-12-16 | M0 implemented. Recorded the M0 decisions as taken, dropped `etcetera` from B1, simplified the release-mode smoke test (no `test-util`), and added implementation notes to M0. |

@@ -100,10 +100,13 @@ shortcoming.
 
 ### 2.4 Project status
 
-The project is at an early stage: the crate is a single binary (`src/main.rs`) and `contracts`
-is the only dependency. Most of the features above are planned rather than implemented. The
-core technology stack is decided (see [§8.3](#83-core-technology-stack)); those crates are
-added to `Cargo.toml` when the first code that needs them is written.
+The project is at an early stage. Milestone M0 (foundations) of the
+[implementation plan](plans/implementation_plan_2026-12-16.md) is done: the library and a thin
+binary; the core's text, option, key, and editing foundations; the environment abstraction and
+file loading; configuration; the terminal UI; and the event loop. Most of the features above
+are planned rather than implemented. The core technology stack is decided (see
+[§8.3](#83-core-technology-stack)); the remaining crates are added to `Cargo.toml` when the
+first code that needs them is written.
 Consequences for agents:
 
 - Expect to establish patterns, not just follow them. When a change introduces the first
@@ -122,7 +125,8 @@ Consequences for agents:
 | [`rust-instructions.md`](rust-instructions.md) | Mandatory Rust coding conventions. |
 | [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) | Crate manifest and locked dependency graph (edition 2024). `Cargo.lock` is committed. |
 | [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
-| [`src/main.rs`](src/main.rs) | Binary entry point. |
+| [`src/`](src/) | The library ([`src/lib.rs`](src/lib.rs), one module per subsystem) and the thin binary ([`src/main.rs`](src/main.rs)). Rendering snapshots live in [`src/ui/snapshots/`](src/ui/snapshots/). |
+| [`tests/`](tests/) | Integration tests: layer rules, environment conformance, release-mode contracts, and end-to-end tests in a pseudo-terminal. |
 | [`.devcontainer/`](.devcontainer/) | Development container: its definition (`devcontainer.json`), image (`Containerfile`), and configuration for Podman inside it (`containers.conf`). |
 | [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
 | [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. The current architecture is in [`initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md). |
@@ -131,12 +135,16 @@ Consequences for agents:
 | [`CODEOWNERS`](CODEOWNERS) | Required reviewers for all paths. |
 | [`LICENSE`](LICENSE) | GNU Affero General Public License v3.0 (AGPL-3.0). |
 
-As the project grows, it follows the layout recommended by `rust-instructions.md`:
+The layout follows `rust-instructions.md` and design §24.1:
 
-- `src/lib.rs`: the library crate root, holding all editor logic.
-- `src/main.rs`: a thin binary that parses arguments, sets up the terminal and runtime, and
-  calls into the library.
-- `src/<module>.rs` or `src/<module>/mod.rs`: one module per subsystem (see [§8](#8-architecture-principles)).
+- `src/lib.rs`: the library crate root, holding all editor logic; its documentation lists each
+  dependency and its purpose.
+- `src/main.rs`: a thin binary that parses arguments, starts the runtime, and calls
+  `vied::app::run`, which sets up and restores the terminal.
+- `src/<module>/mod.rs`: one module per subsystem (see [§8](#8-architecture-principles)):
+  `core/` (pure editor logic), `ui/`, `env/`, `files/`, `config/`, and `app/`. Modules are
+  created when first needed.
+- `src/testing/`: test fakes and shared test suites (see [§13](#13-testing)).
 - `tests/`: integration tests with descriptive file names.
 - `examples/` and `benches/`: added as needed.
 
@@ -175,9 +183,9 @@ The repository keeps its git hooks in [`git-hooks/`](git-hooks/). Install them o
 ./git-hooks/setup-hooks.sh
 ```
 
-The `pre-commit` hook rejects non-ASCII file names and runs tests, clippy, rustfmt, rustdoc,
-and `cargo audit`. **Never bypass it** with `git commit --no-verify`. If the hook fails, fix
-the cause.
+The `pre-commit` hook rejects non-ASCII file names, checks for a second copy of `crossterm`,
+and runs tests, doctests, clippy, rustfmt, rustdoc, and `cargo audit`. **Never bypass it**
+with `git commit --no-verify`. If the hook fails, fix the cause.
 
 ---
 
@@ -242,9 +250,8 @@ project-specific detail. It does not replace that document.
 - Do **not** use `panic!`, `unreachable!`, `todo!`, or unchecked indexing (`slice[i]`) in
   paths where the input could be out of range. Prefer `.get(i)` and return an error.
 - Define error types with [`thiserror`](https://docs.rs/thiserror) (version 2). Each module
-  that can fail exposes its own error enum; a crate-level error type aggregates them with
-  `#[from]` conversions. Record the location of the crate-level error type in this guide when
-  it is created.
+  that can fail exposes its own error enum; the crate-level error type, `vied::Error` in
+  [`src/error.rs`](src/error.rs), aggregates them with `#[from]` conversions.
   - Give every variant an `#[error("...")]` message, and keep the underlying cause with
     `#[source]` or `#[from]` so that the error chain is preserved.
   - Make variants carry structured data (paths, line numbers, command names), not
@@ -478,6 +485,14 @@ contract-guarded public interface. Create them as they are needed, not in advanc
   editor commands, and commands are executed by the engine. Key mappings stay data, not code.
 - **Keep `main.rs` thin.** All logic lives in the library crate so it can be tested and
   documented.
+- **Layer rules are enforced.** [`tests/layering.rs`](tests/layering.rs) fails if code under
+  `src/core/` uses `tokio`, `ratatui`, `crossterm`, `std::fs`, `std::process`, `std::net`,
+  `std::env`, `std::time::Instant`, `std::time::SystemTime`, `crate::ui`, `crate::app`, or a
+  service module; if `src/ui/` uses a service module or `crate::app`; or if a service module
+  (`env`, `files`, `config`, `testing`) uses `crate::ui`, `crate::app`, `ratatui`, or
+  `crossterm`. The core reads time only through `core::clock::Clock`. Plain data that both
+  layers need, such as `EnvId`, `EnvPath`, and `Location`, lives in the core
+  (`core::location`).
 
 ### 8.3 Core technology stack
 
@@ -515,10 +530,9 @@ when the decision was made; use the version in `Cargo.lock` once the crate is ad
 - **Initialize with `ratatui::try_init()`**, not `ratatui::init()`, because `init()` panics on
   failure. Call it after any other panic hooks are installed (ratatui installs a hook that
   restores the terminal), and call `ratatui::restore()` on every exit path.
-- **Use ratatui's re-exported crossterm** (`ratatui::crossterm`) so that there is only one
-  crossterm version in the dependency tree. If the crossterm `event-stream` feature is needed
-  for async input, add `crossterm` as a direct dependency pinned to the same version ratatui
-  uses, and confirm with `cargo tree --duplicates` that only one copy is present.
+- **Keep one crossterm.** vied depends on `crossterm` directly for its `event-stream`
+  feature, at the version ratatui uses. CI and the `pre-commit` hook fail if
+  `cargo tree --duplicates` shows a second copy; update both crates together.
 - **Redraw on demand.** Redraw when state changes or the terminal is resized, rather than on
   a fixed fast timer.
 - **Show control characters visibly.** ratatui's string-drawing helpers silently drop control
@@ -753,8 +767,32 @@ AI providers. Treat every boundary as hostile.
 - **Tests are deterministic and hermetic.** They need no real terminal, network, SSH host,
   language server, or API key. Use fakes behind the traits described in
   [§8.2](#82-principles) and temporary directories for file-system tests.
-- **Rendering tests** draw into ratatui's `TestBackend` and assert on the resulting buffer;
-  they never need a real terminal.
+- **Rendering tests** draw into ratatui's `TestBackend` and compare the screen with `insta`
+  snapshots in `src/ui/snapshots/`; they never need a real terminal. Review every new or
+  changed snapshot before committing it; CI fails on unreviewed snapshots
+  (`INSTA_UPDATE=no`).
+- **Test fakes** (`MemoryEnv`, scripted processes, and later a fake language server and a fake
+  ACP agent) live in [`src/testing/`](src/testing/), compiled for the crate's own tests and
+  with the non-default `test-util` feature, and hidden from the documentation. Because
+  `--all-features` builds them as library code, they follow the production rules (no `unwrap`
+  or `expect`) and use only the library's own dependencies; helpers that need a
+  dev-dependency go in `tests/support/`. Integration tests that use them declare
+  `required-features = ["test-util"]` in `Cargo.toml`.
+- **Environment conformance.** Every `Environment` implementation passes the shared suite in
+  `src/testing/conformance.rs`, run by [`tests/env_conformance.rs`](tests/env_conformance.rs).
+- **End-to-end tests** in [`tests/pty.rs`](tests/pty.rs) run the real binary in a
+  pseudo-terminal (`portable-pty`) with a temporary home and XDG directories. They check what
+  is on screen through the harness's screen model, because ratatui writes only the cells that
+  change. Test-only hooks in the binary, such as `:DebugPanic`, exist only with the `test-util`
+  feature and run only when `VIED_TEST_HOOKS=1` is set.
+- **No process-global state in tests.** Code reads environment variables through an injected
+  lookup (`app::paths::EnvLookup`), so tests never call `std::env::set_var`, which is `unsafe`
+  in edition 2024. The core reads time through `core::clock::Clock`; tests use
+  `ManualClock`.
+- **Release-mode contracts.** [`tests/release_contracts.rs`](tests/release_contracts.rs)
+  compiles only without debug assertions; CI runs it with
+  `cargo test --release --test release_contracts` to check that violated preconditions return
+  errors instead of panicking (see [§7.1](#71-contracts-vs-error-handling)).
 - **Async tests** use `#[tokio::test]`. Tests involving timeouts or delays use paused time
   (`#[tokio::test(start_paused = true)]`, which requires the `test-util` feature in
   `[dev-dependencies]`) instead of real sleeps.
@@ -841,6 +879,8 @@ Notes:
   output. Do not silence it.
 - The `pre-commit` hook runs the same checks; passing them locally keeps commits from being
   rejected.
+- CI also runs on macOS, fails if a second copy of `crossterm` appears, and builds in release
+  mode, where it runs `cargo test --release --locked --test release_contracts`.
 
 ---
 

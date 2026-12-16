@@ -1,0 +1,17 @@
+//! The pure, synchronous editor core (design §4.2).
+//!
+//! The core holds the text, the editing engine, ex commands, and the layout model. It performs
+//! no I/O, never waits, and reads time only through [`clock::Clock`], so it is deterministic
+//! and testable without a terminal. `tests/layering.rs` enforces these rules.
+
+pub mod buffer;
+pub mod clock;
+pub mod edit;
+pub mod editor;
+pub mod event;
+pub mod ex;
+pub mod keymap;
+pub mod layout;
+pub mod location;
+pub mod options;
+pub mod text;

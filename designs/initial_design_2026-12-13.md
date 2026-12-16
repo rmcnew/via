@@ -424,6 +424,8 @@ sequenceDiagram
 |--------|-------|----------------|
 | `app` | app | Event loop, effect dispatch, terminal input task, recovery registry, startup, shutdown, signal handling |
 | `core::text` | core | Rope wrapper, coordinate newtypes, edits, transactions, change sets |
+| `core::location` | core | Environment ids, environment paths, and locations: plain data that the core and services share |
+| `core::clock` | core | The `Clock` trait through which the core reads time, and a manual clock for tests |
 | `core::undo` | core | Undo tree and its serialization model |
 | `core::marks` | core | Marks, jump list, change list, position mapping through edits |
 | `core::registers` | core | Register store and register semantics |
@@ -435,7 +437,7 @@ sequenceDiagram
 | `core::layout` | core | Tab pages, split trees, windows, panels |
 | `core::quickfix` | core | Quickfix and location list models |
 | `core::diff` | core | Diff model and diff-mode navigation |
-| `env` | services | `Environment` trait; local, SSH, and container implementations; paths and locations |
+| `env` | services | `Environment` trait; local, SSH, and container implementations |
 | `files` | services | Loading, decoding, encoding, saving, external change detection, recovery snapshots and edit journals |
 | `syntax` | services | Language registry, tree-sitter worker, highlight queries |
 | `lsp` | services | Language server lifecycle, document sync, requests |
@@ -1827,8 +1829,10 @@ sequenceDiagram
 | 4 | Command-line options |
 | 5 | Runtime changes with `:set` and `:map` |
 
-Base directories are resolved with the `etcetera` crate using the XDG strategy on both Linux
-and macOS.
+Base directories follow the XDG Base Directory rules on both Linux and macOS
+(`$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`, `$XDG_CACHE_HOME`, and `$XDG_RUNTIME_DIR`, with the
+standard defaults under `$HOME`). vied resolves them itself from an injected environment
+lookup, so that tests can supply the environment.
 
 **Project trust** (D29). Language servers can run project code when they start (for example,
 rust-analyzer runs build scripts and procedural macros), and a project configuration can set
@@ -1915,8 +1919,11 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
 
 ## 19. Logging and Diagnostics
 
-- `tracing` with `tracing-appender` writes rotating logs to the state directory. The level comes
-  from configuration, `--log-level`, or the `VIED_LOG` environment variable (default `warn`).
+- Logs go to `$XDG_STATE_HOME/vied/log/vied.log`, created with mode 0600 and rotated by size
+  at startup (three old files are kept). `tracing-subscriber` formats them, and
+  `tracing-appender`'s non-blocking writer keeps writes off the event loop. The level comes
+  from `--log-level`, then the `VIED_LOG` environment variable, then configuration (default
+  `warn`).
 - Contracts panic in debug builds and are compiled out of release builds (D34), so contract
   violations do not reach the log; a boundary that detects a violated precondition in its body
   logs it ([§5.3](#53-edits-transactions-and-change-sets)).
@@ -2080,30 +2087,30 @@ The core stack (`AGENTS.md` §8.3) is approved. Crates marked **proposed** need 
 | `openssh-sftp-client` | 0.15.x | MIT | SFTP file operations | Approved (D12) |
 | `agent-client-protocol` | 5.x | Apache-2.0 | ACP client | Approved (D14) |
 | `serde`, `toml` | 1.x | MIT / Apache-2.0 | Configuration | Approved (D10) |
-| `crossterm` (feature `event-stream`) | same as ratatui | MIT | Async terminal input | Proposed |
+| `crossterm` (feature `event-stream`) | same as ratatui | MIT | Async terminal input | Approved (B1) |
 | `lsp-types` | 0.97.x | MIT | LSP types | Proposed |
 | `async-lsp` | 0.2.x | MIT / Apache-2.0 | LSP client main loop | Proposed |
 | `imara-diff` | 0.2.x | Apache-2.0 | Diff algorithm | Proposed |
 | `nucleo` | 0.5.x | MPL-2.0 | Fuzzy matching (runs its own `rayon` pool) | Proposed |
 | `ignore` | 0.4.x | Unlicense / MIT | Directory walking, gitignore | Proposed |
 | `notify` | 9.x | CC0-1.0 | Local file watching | Proposed |
-| `unicode-segmentation` | 1.x | MIT / Apache-2.0 | Grapheme clusters | Proposed |
-| `unicode-width` | 0.2.x | MIT / Apache-2.0 | Display widths | Proposed |
+| `unicode-segmentation` | 1.x | MIT / Apache-2.0 | Grapheme clusters | Approved (B1) |
+| `unicode-width` | 0.2.x | MIT / Apache-2.0 | Display widths | Approved (B1) |
 | `encoding_rs` | 0.8.x | (Apache-2.0 / MIT) and BSD-3-Clause | Non-UTF-8 encodings | Proposed |
 | `arboard` | 3.x | MIT / Apache-2.0 | System clipboard | Proposed |
-| `etcetera` | 0.11.x | MIT / Apache-2.0 | XDG base directories | Proposed |
 | `serde_json` | 1.x | MIT / Apache-2.0 | State and recovery data | Proposed |
-| `clap` | 4.x | MIT / Apache-2.0 | Command-line arguments | Proposed |
-| `tracing`, `tracing-appender`, `tracing-subscriber` (default features, including `tracing-log`) | 0.1.x / 0.2.x / 0.3.x | MIT | Logging, and the bridge from `log` | Proposed |
-| `futures` | 0.3.x | MIT / Apache-2.0 | `BoxFuture`, stream utilities | Proposed |
-| `bytes` | 1.x | MIT | Chunks in environment streams | Proposed |
+| `clap` | 4.x | MIT / Apache-2.0 | Command-line arguments | Approved (B1) |
+| `tracing`, `tracing-appender`, `tracing-subscriber` (features `fmt`, `registry`, `tracing-log`) | 0.1.x / 0.2.x / 0.3.x | MIT | Logging, written on a background thread; forwards records from crates that use `log` | Approved (B1) |
+| `futures` | 0.3.x | MIT / Apache-2.0 | `BoxFuture`, stream utilities | Approved (B1) |
+| `bytes` | 1.x | MIT | Chunks in environment streams | Approved (B1) |
 | `blake3` | 1.x | CC0-1.0 / Apache-2.0 | Stable content hashes and file names (D37) | Proposed |
-| `tokio-util` | 0.7.x | MIT | Cancellation tokens, codecs | Proposed |
-| `slotmap` | 1.x | Zlib | Generational IDs for buffers and windows | Proposed |
+| `tokio-util` | 0.7.x | MIT | Cancellation tokens, codecs | Approved (B1) |
+| `slotmap` | 1.x | Zlib | Generational IDs for buffers and windows | Approved (B1) |
 | `nix` | latest | MIT | Safe signal handling for suspend | Proposed |
-| `tempfile` (dev) | 3.x | MIT / Apache-2.0 | Tests | Proposed |
-| `proptest` (dev) | 1.x | MIT / Apache-2.0 | Property tests | Proposed |
-| `insta` (dev) | 1.x | Apache-2.0 | Snapshot tests | Proposed |
+| `tempfile` (dev) | 3.x | MIT / Apache-2.0 | Tests | Approved (B1) |
+| `proptest` (dev) | 1.x | MIT / Apache-2.0 | Property tests | Approved (B1) |
+| `insta` (dev) | 1.x | Apache-2.0 | Snapshot tests | Approved (B1) |
+| `portable-pty` (dev) | 0.9.x | MIT | End-to-end tests of the binary in a pseudo-terminal | Approved (B1) |
 
 All licenses listed are compatible with AGPL-3.0. The Claude ACP adapter (Apache-2.0) and the
 Antigravity CLI are separate programs that vied launches, not linked dependencies.
@@ -2309,4 +2316,4 @@ idle_disconnect_minutes = 30
 |------|---------|
 | 2026-12-13 | Initial draft. |
 | 2026-12-14 | Revised after design review. Decided: LF-only buffer text with `crlf(false)` searches (D32); `binary` option in 1.0, hex mode in 1.x (D33); agent edits saved to disk and rejectable (D25, [§16.5](#165-reviewing-agent-changes)); edit journal for crash recovery (D26, [§5.7](#57-crash-recovery)); one trust decision per project covering language servers, with config approval tied to its hash (D29, [§17.1](#171-files-and-precedence)); `mouse=nvi`. Added: release-mode contracts and fail-safe boundaries (D34, [§5.3](#53-edits-transactions-and-change-sets)); non-blocking dispatch and interruptible long-running commands ([§4.7](#47-dispatch-and-backpressure), [§4.8](#48-long-running-commands-and-interrupts)); synchronous command searches (D36, [§7.4](#74-search)); recovery registry for the panic hook; terminal handoff that stops the input reader ([§8.5](#85-terminal-features)); streaming environment I/O and container requirements ([§10.1](#101-the-environment-abstraction), [§10.4](#104-devcontainer-environment)); two-stage configuration validation ([§17.3](#173-validation)); persistence skip list (D38, [§18](#18-persistent-state)); OSC 52 output rules ([§6.5](#65-registers-and-clipboard)); character-boundary checks and blockwise edits across wide characters ([§5.3](#53-edits-transactions-and-change-sets), [§6.4](#64-command-catalog)); `log`, `bytes`, and `blake3` dependencies; self-hosting checkpoint ([§25](#25-roadmap)). |
-| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). Decided: Podman as the default container engine, with Docker configurable (D39, [§10.4](#104-devcontainer-environment)); Zellij as the primary terminal multiplexer, with tmux still supported (D40, [§6.5](#65-registers-and-clipboard)). Revised D34: `contracts` is declared with `override_debug`, so contracts panic in debug and test builds and are compiled out of every release build, replacing `override_log`; removed the `log` dependency. Decided D41: a bounded look-ahead for matches that span lines, and a search cache kept current in place with a total memory limit ([§7.4](#74-search), [§7.5](#75-substitute-and-global)). |
+| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). Decided: Podman as the default container engine, with Docker configurable (D39, [§10.4](#104-devcontainer-environment)); Zellij as the primary terminal multiplexer, with tmux still supported (D40, [§6.5](#65-registers-and-clipboard)). Revised D34: `contracts` is declared with `override_debug`, so contracts panic in debug and test builds and are compiled out of every release build, replacing `override_log`; removed the `log` dependency. Decided D41: a bounded look-ahead for matches that span lines, and a search cache kept current in place with a total memory limit ([§7.4](#74-search), [§7.5](#75-substitute-and-global)). M0 implementation: `EnvId`, `EnvPath`, and `Location` live in `core::location` and the core's clock in `core::clock` ([§4.5](#45-module-map)); base directories are resolved without `etcetera`, which cannot take an injected environment ([§17.1](#171-files-and-precedence)); log files are opened with mode 0600 and rotated by size ([§19](#19-logging-and-diagnostics)). |

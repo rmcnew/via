@@ -1,0 +1,691 @@
+//! Environments: where files live and processes run (design §10.1).
+//!
+//! All file access and process creation goes through the [`Environment`] trait, even for local
+//! files, so that SSH hosts and containers (M7) slot in without changes elsewhere. The trait is
+//! async and returns boxed futures so it can be used as a trait object. Following AGENTS §7.2,
+//! it carries no contracts itself: callers use the [`EnvHandle`] facade, whose boundary checks
+//! are contract-guarded helpers, and every implementation passes the shared conformance suite
+//! (`src/testing/conformance.rs`).
+
+mod local;
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use bytes::Bytes;
+use contracts::{ensures, requires};
+use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+pub use crate::core::location::{EnvId, EnvPath, Location, PathError};
+pub use local::LocalEnv;
+
+/// What an environment operation was doing when it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvOp {
+    /// Reading a file.
+    Read,
+    /// Reading a file's metadata.
+    Stat,
+    /// Listing a directory.
+    ListDir,
+    /// Creating a directory.
+    CreateDir,
+    /// Renaming a file.
+    Rename,
+    /// Removing a file or directory.
+    Remove,
+    /// Resolving a path.
+    Canonicalize,
+    /// Starting a process.
+    Spawn,
+    /// Waiting for or stopping a process.
+    Process,
+}
+
+impl fmt::Display for EnvOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            EnvOp::Read => "read",
+            EnvOp::Stat => "inspect",
+            EnvOp::ListDir => "list",
+            EnvOp::CreateDir => "create directory",
+            EnvOp::Rename => "rename",
+            EnvOp::Remove => "remove",
+            EnvOp::Canonicalize => "resolve",
+            EnvOp::Spawn => "start",
+            EnvOp::Process => "control process",
+        })
+    }
+}
+
+/// The kind of an environment failure, independent of the operating system's error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvErrorKind {
+    /// The file or directory does not exist.
+    NotFound,
+    /// The user may not perform the operation.
+    PermissionDenied,
+    /// The target already exists.
+    AlreadyExists,
+    /// A directory was found where a file was expected.
+    IsADirectory,
+    /// A file was found where a directory was expected.
+    NotADirectory,
+    /// The data is larger than the caller allows.
+    TooLarge,
+    /// The request was malformed.
+    InvalidInput,
+    /// Anything else.
+    Other,
+}
+
+impl From<io::ErrorKind> for EnvErrorKind {
+    fn from(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::NotFound => EnvErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied => EnvErrorKind::PermissionDenied,
+            io::ErrorKind::AlreadyExists => EnvErrorKind::AlreadyExists,
+            io::ErrorKind::IsADirectory => EnvErrorKind::IsADirectory,
+            io::ErrorKind::NotADirectory => EnvErrorKind::NotADirectory,
+            io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => EnvErrorKind::InvalidInput,
+            _ => EnvErrorKind::Other,
+        }
+    }
+}
+
+/// A failed environment operation.
+#[derive(Debug, thiserror::Error)]
+#[error("could not {op}{}: {source}", path_suffix(.path.as_ref()))]
+pub struct EnvError {
+    op: EnvOp,
+    path: Option<EnvPath>,
+    kind: EnvErrorKind,
+    #[source]
+    source: io::Error,
+}
+
+fn path_suffix(path: Option<&EnvPath>) -> String {
+    path.map(|p| format!(" \"{p}\"")).unwrap_or_default()
+}
+
+impl EnvError {
+    /// Creates an error from an I/O error.
+    #[must_use]
+    pub fn io(op: EnvOp, path: Option<&EnvPath>, source: io::Error) -> Self {
+        Self {
+            op,
+            path: path.cloned(),
+            kind: source.kind().into(),
+            source,
+        }
+    }
+
+    /// Creates an error of a given kind with a description.
+    #[must_use]
+    pub fn new(op: EnvOp, path: Option<&EnvPath>, kind: EnvErrorKind, message: &str) -> Self {
+        Self {
+            op,
+            path: path.cloned(),
+            kind,
+            source: io::Error::other(message.to_string()),
+        }
+    }
+
+    /// Returns the operation that failed.
+    #[must_use]
+    pub fn op(&self) -> EnvOp {
+        self.op
+    }
+
+    /// Returns the path involved, if any.
+    #[must_use]
+    pub fn path(&self) -> Option<&EnvPath> {
+        self.path.as_ref()
+    }
+
+    /// Returns the kind of failure.
+    #[must_use]
+    pub fn kind(&self) -> EnvErrorKind {
+        self.kind
+    }
+}
+
+/// The type of a directory entry or file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// A symbolic link (only reported by [`Environment::read_dir`], which does not follow
+    /// links).
+    Symlink,
+    /// Anything else: devices, sockets, pipes.
+    Other,
+}
+
+/// Metadata of a file, following symbolic links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    /// The file's type.
+    pub kind: FileKind,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its modification time, if the environment reports one.
+    pub modified: Option<SystemTime>,
+    /// Its POSIX permission bits.
+    pub mode: u32,
+    /// Whether nobody may write it (no write permission bits).
+    pub read_only: bool,
+}
+
+/// An entry of a directory listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// The entry's name: bytes, because local names need not be UTF-8.
+    pub name: Vec<u8>,
+    /// The entry's type, without following symbolic links.
+    pub kind: FileKind,
+}
+
+/// What [`Environment::remove`] removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveKind {
+    /// A file.
+    File,
+    /// An empty directory.
+    EmptyDir,
+    /// A directory and everything in it.
+    Tree,
+}
+
+/// A file's contents as a stream of chunks, so that large files are never held in one
+/// allocation while being read.
+pub type ByteStream = BoxStream<'static, Result<Bytes, EnvError>>;
+
+/// What a child process's standard stream is connected to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StdioSpec {
+    /// Nothing (`/dev/null`).
+    #[default]
+    Null,
+    /// A pipe that vied reads or writes.
+    Piped,
+    /// vied's own stream.
+    Inherit,
+}
+
+/// A process to start: a program and an argument vector, never a shell string (design §10.5).
+///
+/// # Examples
+///
+/// ```
+/// use vied::env::{CommandSpec, StdioSpec};
+///
+/// let spec = CommandSpec::new("git")
+///     .arg("status")
+///     .arg("--porcelain=v2")
+///     .stdout(StdioSpec::Piped);
+/// assert_eq!(spec.program(), "git");
+/// assert_eq!(spec.arguments().len(), 2);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    program: OsString,
+    args: Vec<OsString>,
+    cwd: Option<EnvPath>,
+    env: Vec<(OsString, OsString)>,
+    stdin: StdioSpec,
+    stdout: StdioSpec,
+    stderr: StdioSpec,
+}
+
+impl CommandSpec {
+    /// Starts describing a process that runs `program`.
+    #[must_use]
+    pub fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            stdin: StdioSpec::Null,
+            stdout: StdioSpec::Null,
+            stderr: StdioSpec::Null,
+        }
+    }
+
+    /// Adds an argument.
+    #[must_use]
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Adds arguments.
+    #[must_use]
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Sets the working directory.
+    #[must_use]
+    pub fn current_dir(mut self, dir: EnvPath) -> Self {
+        self.cwd = Some(dir);
+        self
+    }
+
+    /// Adds an environment variable for the process.
+    #[must_use]
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Connects standard input.
+    #[must_use]
+    pub fn stdin(mut self, spec: StdioSpec) -> Self {
+        self.stdin = spec;
+        self
+    }
+
+    /// Connects standard output.
+    #[must_use]
+    pub fn stdout(mut self, spec: StdioSpec) -> Self {
+        self.stdout = spec;
+        self
+    }
+
+    /// Connects standard error.
+    #[must_use]
+    pub fn stderr(mut self, spec: StdioSpec) -> Self {
+        self.stderr = spec;
+        self
+    }
+
+    /// Returns the program.
+    #[must_use]
+    pub fn program(&self) -> &OsStr {
+        &self.program
+    }
+
+    /// Returns the arguments.
+    #[must_use]
+    pub fn arguments(&self) -> &[OsString] {
+        &self.args
+    }
+
+    /// Returns the working directory, if set.
+    #[must_use]
+    pub fn working_dir(&self) -> Option<&EnvPath> {
+        self.cwd.as_ref()
+    }
+
+    /// Returns the added environment variables.
+    #[must_use]
+    pub fn env_vars(&self) -> &[(OsString, OsString)] {
+        &self.env
+    }
+
+    /// Returns how (standard input, output, error) are connected.
+    #[must_use]
+    pub fn stdio(&self) -> (StdioSpec, StdioSpec, StdioSpec) {
+        (self.stdin, self.stdout, self.stderr)
+    }
+}
+
+/// How a process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessStatus {
+    /// The exit code, if it exited normally.
+    pub code: Option<i32>,
+    /// The signal that ended it, if any.
+    pub signal: Option<i32>,
+}
+
+impl ProcessStatus {
+    /// Returns `true` if the process exited with code 0.
+    #[must_use]
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// Waits for and stops a child process; implemented by each environment.
+pub trait ChildControl: Send + fmt::Debug {
+    /// Waits for the process to exit.
+    fn wait(&mut self) -> BoxFuture<'_, Result<ProcessStatus, EnvError>>;
+    /// Stops the process and waits for it to exit.
+    fn kill(&mut self) -> BoxFuture<'_, Result<(), EnvError>>;
+    /// Returns the process id, if the environment has one.
+    fn id(&self) -> Option<u32>;
+}
+
+/// The standard input of a child process.
+pub type ChildStdin = Box<dyn AsyncWrite + Send + Unpin>;
+/// The standard output or error of a child process.
+pub type ChildOutput = Box<dyn AsyncRead + Send + Unpin>;
+
+/// A running process.
+pub struct Child {
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildOutput>,
+    stderr: Option<ChildOutput>,
+    control: Box<dyn ChildControl>,
+}
+
+impl fmt::Debug for Child {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Child")
+            .field("stdin", &self.stdin.is_some())
+            .field("stdout", &self.stdout.is_some())
+            .field("stderr", &self.stderr.is_some())
+            .field("control", &self.control)
+            .finish()
+    }
+}
+
+impl Child {
+    /// Assembles a child from its parts; used by environment implementations.
+    #[must_use]
+    pub fn new(
+        stdin: Option<ChildStdin>,
+        stdout: Option<ChildOutput>,
+        stderr: Option<ChildOutput>,
+        control: Box<dyn ChildControl>,
+    ) -> Self {
+        Self {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        }
+    }
+
+    /// Takes the standard input pipe, if it was piped.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+
+    /// Takes the standard output pipe, if it was piped.
+    pub fn take_stdout(&mut self) -> Option<ChildOutput> {
+        self.stdout.take()
+    }
+
+    /// Takes the standard error pipe, if it was piped.
+    pub fn take_stderr(&mut self) -> Option<ChildOutput> {
+        self.stderr.take()
+    }
+
+    /// Waits for the process to exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the environment cannot wait for the process.
+    pub async fn wait(&mut self) -> Result<ProcessStatus, EnvError> {
+        self.control.wait().await
+    }
+
+    /// Stops the process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the process cannot be stopped.
+    pub async fn kill(&mut self) -> Result<(), EnvError> {
+        self.control.kill().await
+    }
+
+    /// Returns the process id, if the environment has one.
+    #[must_use]
+    pub fn id(&self) -> Option<u32> {
+        self.control.id()
+    }
+}
+
+/// A place where files live and processes run: the local machine, and later SSH hosts and
+/// containers.
+pub trait Environment: Send + Sync + fmt::Debug {
+    /// The identifier used in locations and the status line.
+    fn id(&self) -> EnvId;
+
+    /// Opens a file for reading as a stream of chunks.
+    fn read_stream<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<ByteStream, EnvError>>;
+
+    /// Returns a file's metadata, following symbolic links.
+    fn stat<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<FileStat, EnvError>>;
+
+    /// Lists a directory.
+    fn read_dir<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<Vec<DirEntry>, EnvError>>;
+
+    /// Creates a directory (not its parents).
+    fn create_dir<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<(), EnvError>>;
+
+    /// Renames a file or directory, replacing the target if it exists.
+    fn rename<'a>(
+        &'a self,
+        from: &'a EnvPath,
+        to: &'a EnvPath,
+    ) -> BoxFuture<'a, Result<(), EnvError>>;
+
+    /// Removes a file or directory.
+    fn remove<'a>(
+        &'a self,
+        path: &'a EnvPath,
+        kind: RemoveKind,
+    ) -> BoxFuture<'a, Result<(), EnvError>>;
+
+    /// Resolves symbolic links and relative components.
+    fn canonicalize<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<EnvPath, EnvError>>;
+
+    /// Starts a process from an argument vector, never through a shell.
+    fn spawn<'a>(&'a self, command: &'a CommandSpec) -> BoxFuture<'a, Result<Child, EnvError>>;
+}
+
+/// The facade through which the rest of vied uses an environment.
+///
+/// It holds the boundary checks (contracts for programming errors) and helpers such as
+/// [`EnvHandle::read_to_end`]. Cloning is cheap.
+#[derive(Debug, Clone)]
+pub struct EnvHandle {
+    env: Arc<dyn Environment>,
+}
+
+/// Checks a read limit at the facade boundary.
+#[requires(limit > 0, "a read limit is at least one byte")]
+fn check_read_limit(limit: usize) {
+    let _ = limit;
+}
+
+/// Checks a process description at the facade boundary.
+#[requires(!command.program().is_empty(), "a process has a program to run")]
+fn check_command(command: &CommandSpec) {
+    let _ = command;
+}
+
+/// Checks the result of a bounded read.
+#[ensures(ret.as_ref().is_ok_and(|data| data.len() <= limit) || ret.is_err(), "a bounded read returns at most `limit` bytes")]
+fn checked_read(result: Result<Vec<u8>, EnvError>, limit: usize) -> Result<Vec<u8>, EnvError> {
+    result
+}
+
+impl EnvHandle {
+    /// Wraps an environment.
+    #[must_use]
+    pub fn new(env: Arc<dyn Environment>) -> Self {
+        Self { env }
+    }
+
+    /// Returns the environment's id.
+    #[must_use]
+    pub fn id(&self) -> EnvId {
+        self.env.id()
+    }
+
+    /// Opens a file as a stream of chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the file cannot be opened.
+    pub async fn read_stream(&self, path: &EnvPath) -> Result<ByteStream, EnvError> {
+        self.env.read_stream(path).await
+    }
+
+    /// Reads a whole file of at most `limit` bytes, for small files such as configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the file cannot be read, or one of kind
+    /// [`EnvErrorKind::TooLarge`] if it is larger than `limit`.
+    ///
+    /// # Panics
+    ///
+    /// In debug and test builds, panics if `limit` is zero (contract violation).
+    pub async fn read_to_end(&self, path: &EnvPath, limit: usize) -> Result<Vec<u8>, EnvError> {
+        check_read_limit(limit);
+        let result = async {
+            let mut stream = self.env.read_stream(path).await?;
+            let mut data = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                if data.len() + chunk.len() > limit {
+                    return Err(EnvError::new(
+                        EnvOp::Read,
+                        Some(path),
+                        EnvErrorKind::TooLarge,
+                        &format!("file is larger than {limit} bytes"),
+                    ));
+                }
+                data.extend_from_slice(&chunk);
+            }
+            Ok(data)
+        }
+        .await;
+        checked_read(result, limit)
+    }
+
+    /// Returns a file's metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the file cannot be inspected.
+    pub async fn stat(&self, path: &EnvPath) -> Result<FileStat, EnvError> {
+        self.env.stat(path).await
+    }
+
+    /// Lists a directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the directory cannot be listed.
+    pub async fn read_dir(&self, path: &EnvPath) -> Result<Vec<DirEntry>, EnvError> {
+        self.env.read_dir(path).await
+    }
+
+    /// Creates a directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the directory cannot be created.
+    pub async fn create_dir(&self, path: &EnvPath) -> Result<(), EnvError> {
+        self.env.create_dir(path).await
+    }
+
+    /// Renames a file or directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the rename fails.
+    pub async fn rename(&self, from: &EnvPath, to: &EnvPath) -> Result<(), EnvError> {
+        self.env.rename(from, to).await
+    }
+
+    /// Removes a file or directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the removal fails.
+    pub async fn remove(&self, path: &EnvPath, kind: RemoveKind) -> Result<(), EnvError> {
+        self.env.remove(path, kind).await
+    }
+
+    /// Resolves symbolic links and relative components.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the path cannot be resolved.
+    pub async fn canonicalize(&self, path: &EnvPath) -> Result<EnvPath, EnvError> {
+        self.env.canonicalize(path).await
+    }
+
+    /// Starts a process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the process cannot be started.
+    ///
+    /// # Panics
+    ///
+    /// In debug and test builds, panics if the command has no program (contract violation).
+    pub async fn spawn(&self, command: &CommandSpec) -> Result<Child, EnvError> {
+        check_command(command);
+        self.env.spawn(command).await
+    }
+}
+
+/// Finds the environment for an id; implemented by the application's registry.
+pub trait EnvResolver: Send + Sync + fmt::Debug {
+    /// Returns the environment, if it exists.
+    fn resolve(&self, id: EnvId) -> Option<EnvHandle>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_name_the_operation_and_path() -> Result<(), PathError> {
+        let path = EnvPath::new("/etc/shadow")?;
+        let err = EnvError::io(
+            EnvOp::Read,
+            Some(&path),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+        assert_eq!(err.kind(), EnvErrorKind::PermissionDenied);
+        assert!(
+            err.to_string()
+                .starts_with("could not read \"/etc/shadow\": ")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "a process has a program to run")]
+    fn spawning_nothing_violates_the_contract() {
+        check_command(&CommandSpec::new(""));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "a read limit is at least one byte")]
+    fn a_zero_read_limit_violates_the_contract() {
+        check_read_limit(0);
+    }
+}

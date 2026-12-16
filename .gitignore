@@ -1,1 +1,4 @@
 /target
+# insta writes these for snapshots that are new or changed and not yet reviewed
+*.snap.new
+*.pending-snap
