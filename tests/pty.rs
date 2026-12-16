@@ -11,6 +11,14 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+/// Rows of the pseudo-terminal.
+const ROWS: u16 = 24;
+
+/// Columns of the pseudo-terminal. Messages show absolute paths, and temporary directories can
+/// be long (macOS uses `/private/var/folders/.../T/`), so the terminal is wide enough for a
+/// message about any test file to be shown whole instead of cut off at the right edge.
+const COLS: u16 = 200;
+
 /// How long a test waits for the editor to show something or to exit.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -107,8 +115,8 @@ impl Vied {
         test_hooks: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let pty = native_pty_system().openpty(PtySize {
-            rows: 24,
-            cols: 80,
+            rows: ROWS,
+            cols: COLS,
             pixel_width: 0,
             pixel_height: 0,
         })?;
@@ -157,7 +165,7 @@ impl Vied {
 
     /// The current screen, one string per row.
     fn screen(&self) -> Vec<String> {
-        render_screen(&self.output(), 24, 80)
+        render_screen(&self.output(), usize::from(ROWS), usize::from(COLS))
     }
 
     /// Waits until some row of the screen contains `needle`.
