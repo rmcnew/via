@@ -1,6 +1,6 @@
-# Agent Guide for via
+# Agent Guide for vied
 
-This document is the entry point for AI coding agents and automated tools working in the `via`
+This document is the entry point for AI coding agents and automated tools working in the `vied`
 repository. It describes the project, the mandatory rules every change must follow, the
 conventions that keep the codebase consistent, and the verification steps required before a
 task is reported as complete.
@@ -69,7 +69,7 @@ These rules apply to every change. Each one is explained in more detail later in
 
 ### 2.1 Purpose
 
-`via` is a modern terminal text editor with `vim` key bindings and grammar, written in async
+`vied` is a modern terminal text editor with `vim` key bindings and grammar, written in async
 Rust. It provides a lean and efficient, mostly `vim`-compatible editing experience, adds
 features `vim` lacks, and changes behavior where the maintainers consider `vim`'s design a
 shortcoming.
@@ -292,7 +292,7 @@ project-specific detail. It does not replace that document.
 
 ## 7. Design by Contract
 
-`via` uses Design by Contract to define and enforce the agreements between modules. Contracts
+`vied` uses Design by Contract to define and enforce the agreements between modules. Contracts
 are written with the [`contracts`](https://docs.rs/contracts) crate.
 
 ### 7.1 Contracts vs. error handling
@@ -474,7 +474,7 @@ them without a strong reason.
 | Syntax highlighting | [`tree-sitter`](https://docs.rs/tree-sitter) (0.27.x) plus per-language grammar crates | Grammars are compiled in behind Cargo features; loading grammars at runtime would need `unsafe` ([§6.3](#63-unsafe-code)). Grammar crates for the languages listed in design §9.2 may be added; others need approval. Parse in a background worker. Design: §9 |
 | Configuration | [`serde`](https://docs.rs/serde) (1.x) with [`toml`](https://docs.rs/toml) (1.x) | TOML files only; reject unknown keys (`deny_unknown_fields`) and report errors with file, line, and key path. Design: §17 |
 | SSH | [`openssh`](https://docs.rs/openssh) (0.11.x) with [`openssh-sftp-client`](https://docs.rs/openssh-sftp-client) (0.15.x) | Uses the system `ssh` with native multiplexing and `KnownHosts::Strict`; file I/O over SFTP. Build remote commands with `arg` (shell-escaped), never `raw_arg` with untrusted text. Design: §10.3 |
-| AI agents | [`agent-client-protocol`](https://docs.rs/agent-client-protocol) (5.x) | `via` is an ACP client only, on stable protocol v1. Agents run in the project's environment. Design: §16 |
+| AI agents | [`agent-client-protocol`](https://docs.rs/agent-client-protocol) (5.x) | `vied` is an ACP client only, on stable protocol v1. Agents run in the project's environment. Design: §16 |
 
 "Design" refers to the sections of
 [`designs/initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md).
@@ -510,7 +510,7 @@ when the decision was made; use the version in `Cargo.lock` once the crate is ad
 
 ## 9. Async and Concurrency
 
-`via` uses [`tokio`](https://docs.rs/tokio) as its async runtime.
+`vied` uses [`tokio`](https://docs.rs/tokio) as its async runtime.
 
 - **The UI never blocks.** The input-and-render loop must not wait on disk, network, child
   processes, or other slow operations. Offload them to tokio tasks and deliver results through
@@ -549,7 +549,7 @@ when the decision was made; use the version in `Cargo.lock` once the crate is ad
   test name.
 - **Edge cases matter.** Test counts, empty buffers, the first and last lines, empty lines,
   multi-byte and wide characters, tabs, and line endings.
-- **Deviations are deliberate and documented.** Where `via` intentionally differs from Vim,
+- **Deviations are deliberate and documented.** Where `vied` intentionally differs from Vim,
   get the user's agreement, document the difference in user-facing documentation, and add a
   test that pins the new behavior.
 - **Unicode correctness.** Cursor movement and rendering operate on grapheme clusters and
@@ -639,8 +639,8 @@ Replacement strings in `:s` use the syntax of fancy-regex's default `Expander` (
 syntax as the `regex` crate), unchanged. Pass the user's replacement string to the expander
 as written; do not translate Perl replacement syntax.
 
-| Purpose | via (fancy-regex) | Perl |
-|---------|-------------------|------|
+| Purpose | vied (fancy-regex) | Perl |
+|---------|--------------------|------|
 | Numbered group | `$1`, `${1}` | `$1`, `${1}` |
 | Numbered group followed by a letter or `_` | `${1}x` only (`$1x` means a group named `1x`) | `${1}x` or `$1x` |
 | Numbered group followed by a digit | `${1}0` only (`$10` means group `10`) | `${1}0` only (`$10` means group `10`) |
@@ -671,7 +671,7 @@ as written; do not translate Perl replacement syntax.
 
 ## 11. Security
 
-`via` opens untrusted files, runs external programs, talks to remote hosts, and sends data to
+`vied` opens untrusted files, runs external programs, talks to remote hosts, and sends data to
 AI providers. Treat every boundary as hostile.
 
 - **Sanitize terminal output.** File contents, file names, Git output, LSP messages, and AI
@@ -768,7 +768,7 @@ AI providers. Treat every boundary as hostile.
   ///
   /// ```
   /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-  /// let count = via::grammar::parse_count("3")?;
+  /// let count = vied::grammar::parse_count("3")?;
   /// assert_eq!(count, 3);
   /// # Ok(())
   /// # }

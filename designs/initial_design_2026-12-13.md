@@ -1,10 +1,10 @@
-# via: Initial Design
+# vied: Initial Design
 
 | | |
 |---|---|
 | **Status** | Draft, revised after design review |
-| **Date** | 2026-12-13; revised 2026-12-14 (see [Appendix D](#appendix-d-revision-history)) |
-| **Covers** | Version 1.0 of the `via` editor |
+| **Date** | 2026-12-13; revised 2026-12-14, 2026-12-16 (see [Appendix D](#appendix-d-revision-history)) |
+| **Covers** | Version 1.0 of the `vied` editor |
 | **Related documents** | [AGENTS.md](../AGENTS.md), [rust-instructions.md](../rust-instructions.md) |
 
 ---
@@ -38,7 +38,7 @@
 25. [Roadmap](#25-roadmap)
 26. [Risks](#26-risks)
 27. [Open Questions](#27-open-questions)
-28. [Appendix A: Default Key Bindings for via Features](#appendix-a-default-key-bindings-for-via-features)
+28. [Appendix A: Default Key Bindings for vied Features](#appendix-a-default-key-bindings-for-vied-features)
 29. [Appendix B: Example Configuration](#appendix-b-example-configuration)
 30. [Appendix C: References](#appendix-c-references)
 31. [Appendix D: Revision History](#appendix-d-revision-history)
@@ -50,7 +50,7 @@
 ### 1.1 Purpose of this document
 
 This document turns the project overview in [AGENTS.md](../AGENTS.md) into a concrete design for
-version 1.0 of `via`. It records the decisions made so far, defines the architecture,
+version 1.0 of `vied`. It records the decisions made so far, defines the architecture,
 subsystems, data models, and interfaces, and lays out a delivery plan.
 
 It is the reference for implementation work. Where the implementation needs to diverge, update
@@ -61,7 +61,7 @@ described here; code sketches in this document are illustrative and follow those
 
 ### 1.2 Product summary
 
-`via` is a terminal text editor for Linux and macOS, written in async Rust. It offers a
+`vied` is a terminal text editor for Linux and macOS, written in async Rust. It offers a
 Vim-compatible editing experience (modes, operator/motion grammar, registers, macros, ex
 commands, windows and tab pages, diff mode) and builds in the tooling that Vim users usually
 assemble from plugins:
@@ -73,7 +73,7 @@ assemble from plugins:
 - an AI agent pane that hosts agents such as Google Antigravity and Anthropic's Claude through
   the Agent Client Protocol (ACP).
 
-`via` deliberately differs from Vim where Vim's design is a shortcoming: regular expressions
+`vied` deliberately differs from Vim where Vim's design is a shortcoming: regular expressions
 use Perl syntax, configuration is a TOML file rather than Vimscript, and safety features
 (atomic saves, crash recovery, strict host-key checking, confirmation of agent actions) are on
 by default.
@@ -108,7 +108,7 @@ by default.
 - Remote editing over SSH; devcontainer attach and start.
 - AI agent pane as an ACP client.
 - Crash recovery with an edit journal, atomic saves, external-change detection.
-- Byte-exact editing of binary files with the `binary` option (`via -b`).
+- Byte-exact editing of binary files with the `binary` option (`vied -b`).
 
 **Deferred beyond 1.0**
 
@@ -185,7 +185,7 @@ they stand unless changed during review. Items still needing a decision are list
 | D25 | Agent edits | Applied to the buffer and saved to disk once permitted; rejecting a turn restores buffer and disk from the pre-turn snapshot | Decided |
 | D26 | Crash recovery | Per-buffer snapshot plus append-only edit journal, outside the edited file's directory | Decided |
 | D27 | Option defaults | Vim semantics with modernized defaults (as Neovim chose), including `mouse=nvi` | Proposed (`mouse=nvi` decided) |
-| D28 | via-specific commands | Capitalized ex commands with subcommands (`:Lsp restart`, `:Git blame`) | Proposed |
+| D28 | vied-specific commands | Capitalized ex commands with subcommands (`:Lsp restart`, `:Git blame`) | Proposed |
 | D29 | Project trust | One trust decision per project root gates language servers and project config; config approval is tied to the file's content hash | Decided |
 | D30 | `:make` error formats | Regex patterns with named groups instead of Vim's `errorformat` | Proposed |
 | D31 | Crate layout | One library crate plus a thin binary, per `AGENTS.md` §3 | Proposed |
@@ -274,14 +274,14 @@ during M1 to M3 ([§25](#25-roadmap)).
 ```mermaid
 flowchart LR
     user([User]) <--> term[Terminal emulator]
-    term <--> via[via process]
-    via <--> lfs[(Local file system)]
-    via <-->|ssh mux + SFTP| ssh[SSH hosts]
-    via <-->|docker or podman exec| ctr[Containers]
-    via <-->|devcontainer CLI| dcli[devcontainer up]
-    via <-->|JSON-RPC over stdio| lsp[Language servers]
-    via <-->|CLI| git[git]
-    via <-->|ACP over stdio| agents["ACP agents (agy acp, claude-agent-acp)"]
+    term <--> vied[vied process]
+    vied <--> lfs[(Local file system)]
+    vied <-->|ssh mux + SFTP| ssh[SSH hosts]
+    vied <-->|docker or podman exec| ctr[Containers]
+    vied <-->|devcontainer CLI| dcli[devcontainer up]
+    vied <-->|JSON-RPC over stdio| lsp[Language servers]
+    vied <-->|CLI| git[git]
+    vied <-->|ACP over stdio| agents["ACP agents (agy acp, claude-agent-acp)"]
     agents <--> providers[(Model providers)]
 ```
 
@@ -381,7 +381,7 @@ The loop:
 **Terminal input task.** A dedicated task owns crossterm's `EventStream` and forwards
 terminal events to the loop. When it reads `<C-c>`, it also sets a shared interrupt flag
 immediately, so a long-running command can stop before the loop sees the event
-([§4.8](#48-long-running-commands-and-interrupts)). Before via hands the terminal to another
+([§4.8](#48-long-running-commands-and-interrupts)). Before vied hands the terminal to another
 program, the loop stops this task ([§8.5](#85-terminal-features)).
 
 ```mermaid
@@ -448,13 +448,13 @@ sequenceDiagram
 
 **Startup**
 
-1. Parse command-line arguments with `clap` (`via [options] [files...]`, `-d` diff mode,
+1. Parse command-line arguments with `clap` (`vied [options] [files...]`, `-d` diff mode,
    `-R` read-only, `-o`/`-O`/`-p` splits/tabs, `+{N}` and `+/{pattern}`, `-r` recovery list,
    `--clean` to skip configuration).
 2. Initialize logging ([§19](#19-logging-and-diagnostics)).
-3. Load configuration. Errors do not abort startup: via starts with defaults for the invalid
+3. Load configuration. Errors do not abort startup: vied starts with defaults for the invalid
    parts and shows the errors after the first frame.
-4. Install via's panic hook, which writes final recovery snapshots from the recovery
+4. Install vied's panic hook, which writes final recovery snapshots from the recovery
    registry ([§5.7](#57-crash-recovery)) and a crash log, then call `ratatui::try_init()`,
    which adds its own hook that restores the terminal (`AGENTS.md` §8.4).
 5. Start services lazily: open the requested files, draw the first frame, then start Git
@@ -463,9 +463,9 @@ sequenceDiagram
 **Shutdown**
 
 - `:q` refuses to quit with unsaved changes (Vim's E37/E162); `:q!` and `:qa!` discard them.
-- On exit, via sends LSP `shutdown`/`exit` (bounded wait), stops agent processes, flushes
+- On exit, vied sends LSP `shutdown`/`exit` (bounded wait), stops agent processes, flushes
   persistent state, removes the recovery data of saved buffers, and restores the terminal.
-- On SIGTERM or SIGHUP, via flushes the edit journals and writes recovery snapshots for all
+- On SIGTERM or SIGHUP, vied flushes the edit journals and writes recovery snapshots for all
   modified buffers before exiting (Vim preserves swap files on SIGHUP). The signal task does
   this from the recovery registry if the event loop is busy.
 - `<C-z>` suspends: hand the terminal over as in [§8.5](#85-terminal-features), stop the
@@ -665,7 +665,7 @@ contract violation (`AGENTS.md` §7.1).
 
 ### 5.4 Undo tree
 
-`via` implements Vim's undo tree:
+`vied` implements Vim's undo tree:
 
 - Nodes hold a transaction, its inverse, cursor positions, a sequence number, and a timestamp.
 - `u` and `<C-r>` move along the current branch; `g-` and `g+` move chronologically across
@@ -723,10 +723,10 @@ no line break in memory is ever `\r\n`, regular expressions always use `crlf(fal
 ([§7.4](#74-search)). `endofline` records whether the file ended with a newline;
 `fixendofline` (default on, as in Vim) adds one on write.
 
-**Binary files** (D33). The buffer-local `binary` option (`via -b`, `:set binary`) makes
+**Binary files** (D33). The buffer-local `binary` option (`vied -b`, `:set binary`) makes
 editing byte-exact, as in Vim: the file is read as ISO-8859-1, line-ending detection is skipped
 (`fileformat=unix`), and `fixendofline`, `expandtab`, and `textwidth` are turned off. Unlike
-Vim, via also sets `binary` automatically when the first 8 KiB of a file contain a NUL byte,
+Vim, vied also sets `binary` automatically when the first 8 KiB of a file contain a NUL byte,
 and says so in a message, so saving such a file never adds a newline. The hex editing mode
 listed in `AGENTS.md` §2.3 builds on this option in a 1.x release.
 
@@ -759,14 +759,14 @@ and a BLAKE3 content hash for files under a size limit) with the file on disk:
 
 ### 5.7 Crash recovery
 
-`via` keeps recovery data for every modified buffer (D26): a snapshot plus an append-only
+`vied` keeps recovery data for every modified buffer (D26): a snapshot plus an append-only
 journal of the edits made since the snapshot.
 
-- **Where:** `$XDG_STATE_HOME/via/recovery/<id>/`, with mode 0700 for directories and 0600 for
+- **Where:** `$XDG_STATE_HOME/vied/recovery/<id>/`, with mode 0700 for directories and 0600 for
   files, also for remote buffers (which are recovered locally). Vim puts swap files next to the
-  edited file; via keeps repositories and remote hosts clean instead. Paths on the persistence
+  edited file; vied keeps repositories and remote hosts clean instead. Paths on the persistence
   skip list ([§18](#18-persistent-state)) keep their recovery data in
-  `$XDG_RUNTIME_DIR/via/recovery/` instead, which is private to the user and cleared on
+  `$XDG_RUNTIME_DIR/vied/recovery/` instead, which is private to the user and cleared on
   reboot, so secrets edited in `/tmp` or `/dev/shm` never reach persistent storage. Where no
   runtime directory exists (macOS), recovery is off for those paths.
 - **Snapshot:** the buffer's location, the fingerprint of the file as read, the full text at
@@ -787,12 +787,12 @@ journal of the edits made since the snapshot.
   registry (recovering the data from a poisoned lock) and write final snapshots from it.
 - **Removal:** on save, on discarding changes, and on clean exit.
 - **On open:** if recovery data exists for the location:
-  - and its owner process is alive, via reports that the file is being edited by another `via`
+  - and its owner process is alive, vied reports that the file is being edited by another `vied`
     instance and offers: open read-only, edit anyway, or quit;
-  - otherwise via replays the journal onto the snapshot, stopping at the first record with a
+  - otherwise vied replays the journal onto the snapshot, stopping at the first record with a
     bad checksum, and offers: recover, show the differences in diff mode, delete the recovery
     data, or open the file without recovering.
-- `:recover` and `via -r` list and restore recovery data.
+- `:recover` and `vied -r` list and restore recovery data.
 
 ---
 
@@ -852,7 +852,7 @@ flowchart LR
 ```
 
 - **Decoding.** crossterm key events become `KeyInput` values in Vim key notation
-  (`<C-w>`, `<S-Tab>`, `<M-x>`, `<F5>`). When the terminal supports it, via enables the Kitty
+  (`<C-w>`, `<S-Tab>`, `<M-x>`, `<F5>`). When the terminal supports it, vied enables the Kitty
   keyboard enhancement flags so that keys such as `<C-i>` and `<Tab>`, or `<C-m>` and
   `<CR>`, can be told apart.
 - **Paste.** Bracketed paste arrives as one event and is inserted as a single undo step without
@@ -860,7 +860,7 @@ flowchart LR
 - **Mappings.** Each mode has a trie of mappings (built-in defaults plus configuration). An
   ambiguous prefix waits `timeoutlen` (default 1000 ms). Mappings are non-recursive unless
   marked recursive; recursion stops at `maxmapdepth` (1000). A mapping's right-hand side is
-  either a key sequence or a named action (for via features, such as `picker.files`).
+  either a key sequence or a named action (for vied features, such as `picker.files`).
 - **Recording.** Macro recording captures keys as typed (before mappings), as Vim does.
 
 ### 6.3 Command grammar
@@ -957,7 +957,7 @@ character, and every such case is covered by Vim differential tests
 
 Each register stores text plus a type (characterwise, linewise, blockwise with width).
 
-**Clipboard** (D23): `+` and `*` use `arboard` (X11, Wayland, macOS). When via runs inside an
+**Clipboard** (D23): `+` and `*` use `arboard` (X11, Wayland, macOS). When vied runs inside an
 SSH session (detected through `SSH_TTY`) or no clipboard is reachable, writes to `+`/`*` use
 the OSC 52 terminal escape sequence, so the text lands on the user's local clipboard; reads fall
 back to the last text written.
@@ -966,12 +966,12 @@ OSC 52 output follows the terminal-output rule in `AGENTS.md` §8.4: `core::regi
 records the request; the UI layer queues the escape sequence and writes it through the ratatui
 backend between frames. Payloads larger than a configurable limit (default 100,000 bytes after
 base64 encoding, because many terminals and multiplexers drop larger ones) are not sent, and a
-message says so. Inside tmux (`TMUX` set), via sends the plain sequence, which tmux forwards
+message says so. Inside tmux (`TMUX` set), vied sends the plain sequence, which tmux forwards
 when its `set-clipboard` option is `on`; configuration can instead wrap it in tmux's DCS
 passthrough for setups that use `allow-passthrough`.
 
 The `clipboard` option (`unnamed`, `unnamedplus`) works as in
-Vim. The `=` expression register is not available, because via has no expression language.
+Vim. The `=` expression register is not available, because vied has no expression language.
 
 ### 6.6 Repeat and macros
 
@@ -1025,8 +1025,8 @@ compatibility (D27):
 
 ### 6.8 Documented deviations from Vim
 
-| Area | Vim | via |
-|------|-----|-----|
+| Area | Vim | vied |
+|------|-----|------|
 | Regular expressions | Vim dialect | Perl-compatible subset of fancy-regex (`AGENTS.md` §10.1) |
 | `^` and `$` | Match at line boundaries | Same, implemented as multi-line mode; `(?-m)` for whole-text anchors |
 | `:s` replacement strings | `\1`, `&`, `~`, `\n` | fancy-regex `Expander` syntax (`$1`, `${name}`, `$0`, `$$`); validated before use |
@@ -1039,10 +1039,10 @@ compatibility (D27):
 | `K` and `gd` | `keywordprg` and local declaration search | LSP hover and definition when a server is attached; Vim behavior otherwise |
 | `errorformat` | Scanf-like format strings | Regex patterns with named groups ([§15](#15-quickfix-grep-and-make)) |
 | `%` in shell commands | Inserted unquoted | Inserted shell-quoted ([§7.6](#76-shell-commands-and-filters)) |
-| `:help` | Vim's documentation | via's own documentation |
+| `:help` | Vim's documentation | vied's own documentation |
 | Folding | Available | Deferred beyond 1.0 |
 
-Each deviation is documented in via's user-facing help as it is implemented.
+Each deviation is documented in vied's user-facing help as it is implemented.
 
 ---
 
@@ -1078,9 +1078,9 @@ The grammar is `:[range]command[!] [arguments] [| next-command]`.
 | Diff | `:difft[his]` `:diffs[plit]` `:diffo[ff]` `:diffu[pdate]` `:diffg[et]` `:diffpu[t]` |
 | Quickfix | `:gr[ep]` `:mak[e]` `:cope[n]` `:ccl[ose]` `:cn[ext]` `:cp[revious]` `:cfir[st]` `:cla[st]` `:cc` `:col[der]` `:cnew[er]` `:cdo` `:cfdo` and the location-list equivalents (`:lgrep`, `:lopen`, `:lnext`, ...) |
 | Information | `:mes[sages]` `:h[elp]` `:ve[rsion]` |
-| via features | `:Tree`, `:Pick`, `:Lsp`, `:Git`, `:Agent`, `:Remote`, `:Container`, `:Config`, `:Trust` (see [Appendix A](#appendix-a-default-key-bindings-for-via-features)) |
+| vied features | `:Tree`, `:Pick`, `:Lsp`, `:Git`, `:Agent`, `:Remote`, `:Container`, `:Config`, `:Trust` (see [Appendix A](#appendix-a-default-key-bindings-for-vied-features)) |
 
-via-specific commands are capitalized and take subcommands (D28). Vim reserves capitalized
+vied-specific commands are capitalized and take subcommands (D28). Vim reserves capitalized
 names for user-defined commands, so this avoids collisions with Vim's built-in commands and
 their abbreviations (for example, Vim's `:files` is a synonym of `:ls`).
 
@@ -1160,8 +1160,8 @@ pattern and position; they never panic.
   multiplexed connection) or `docker exec -it`.
 - `:{range}!{filter}`, `:r !{cmd}`, and `:w !{cmd}` run without a terminal, with captured
   input and output, cancellable with `<C-c>`; filter output replaces the range in one undo step.
-- Shell commands are the one place where via runs text through a shell, because the user wrote
-  that text as shell code. Special characters that via expands into the command (`%`, `#`) are
+- Shell commands are the one place where vied runs text through a shell, because the user wrote
+  that text as shell code. Special characters that vied expands into the command (`%`, `#`) are
   inserted shell-quoted, unlike Vim, so file names containing spaces or metacharacters cannot
   inject shell syntax.
 
@@ -1314,7 +1314,7 @@ extensions > shebang line > plain text. Modelines are not used for detection by 
 - **Injections** (code fences in Markdown, `<script>` in HTML) are parsed as additional layers
   for configured language pairs.
 - **Native code:** grammar crates compile C (and some C++) sources at build time, so
-  building via requires a C toolchain ([§24.2](#242-dependencies)).
+  building vied requires a C toolchain ([§24.2](#242-dependencies)).
 
 ### 9.3 Safeguards
 
@@ -1393,7 +1393,7 @@ pub trait Environment: Send + Sync + std::fmt::Debug {
 
 | Form | Example |
 |------|---------|
-| SSH URL | `via ssh://alice@build-01:2222/home/alice/project/src/main.rs` |
+| SSH URL | `vied ssh://alice@build-01:2222/home/alice/project/src/main.rs` |
 | SSH, home-relative | `:e ssh://build-01/~/notes.md` |
 | Container | `:e container://my-devcontainer/workspaces/project/README.md` |
 | Relative to the tab's working location | `:e src/lib.rs` after `:tcd ssh://build-01/~/project` |
@@ -1414,7 +1414,7 @@ in that environment.
 | Host keys | `KnownHosts::Strict`: unknown or changed host keys fail with a message explaining how to verify the host with `ssh`. Verification is never disabled. |
 | Authentication | Keys and agents work non-interactively. Interactive authentication (passwords, one-time codes, security-key touch) is an open question ([§27](#27-open-questions)). |
 | File operations | SFTP over the multiplexed connection (`openssh-sftp-client`): read, write to a temporary file plus POSIX rename, stat, read directory, create, remove, resolve paths. |
-| Processes | Commands run over the multiplexed connection. The `openssh` crate escapes each argument for the remote shell; via never concatenates remote command strings. |
+| Processes | Commands run over the multiplexed connection. The `openssh` crate escapes each argument for the remote shell; vied never concatenates remote command strings. |
 | Change detection | No remote file watching. Checks run on focus, on buffer entry, before writes, and on a slow timer for visible buffers. |
 | Latency | Every operation is asynchronous with progress shown in the status line; directories in the file tree load lazily; the fuzzy finder streams results. |
 | Disconnects | The environment is marked disconnected; buffers keep their text (modified buffers are already in their recovery journals). Operations reconnect with backoff; `:Remote reconnect` forces it. |
@@ -1425,17 +1425,17 @@ in that environment.
 | Aspect | Design |
 |--------|--------|
 | Discovery | `.devcontainer/devcontainer.json`, `.devcontainer.json`, or `.devcontainer/<name>/devcontainer.json` in the project root (local projects in 1.0). |
-| Starting | `:Container up` runs `devcontainer up --workspace-folder <dir>` with the official Dev Containers CLI when it is installed, streams its log to a progress view, and reads the resulting JSON (container ID, remote user, remote workspace folder). If the CLI is missing, via shows how to install it; attaching still works. |
+| Starting | `:Container up` runs `devcontainer up --workspace-folder <dir>` with the official Dev Containers CLI when it is installed, streams its log to a progress view, and reads the resulting JSON (container ID, remote user, remote workspace folder). If the CLI is missing, vied shows how to install it; attaching still works. |
 | Attaching | `:Container attach` lists running containers (devcontainers are recognized by the labels the CLI sets, such as `devcontainer.local_folder`) and opens a tab inside the chosen one. |
 | Engine | The `docker` CLI by default; `podman` configurable. Using the CLI respects the user's engine configuration and contexts. |
 | Processes | `docker exec -i [-u <user>] [-w <dir>] [-e K=V] <container> <argv...>`; arguments are passed directly, without a shell. |
-| Files | Inside a bind mount (from `docker inspect`), via reads through the host path, which is fast and supports watching. It writes through the host path only when the file's host owner is the current user and the directory is writable on the host; otherwise (for example with rootless engines, or a `remoteUser` whose ID differs) it writes inside the container as the remote user, so ownership and permissions stay correct. Paths outside bind mounts use `exec` with POSIX tools (see below), passing paths as positional parameters (for example `sh -c 'cat > "$1"' sh <path>`), never interpolated into script text. |
+| Files | Inside a bind mount (from `docker inspect`), vied reads through the host path, which is fast and supports watching. It writes through the host path only when the file's host owner is the current user and the directory is writable on the host; otherwise (for example with rootless engines, or a `remoteUser` whose ID differs) it writes inside the container as the remote user, so ownership and permissions stay correct. Paths outside bind mounts use `exec` with POSIX tools (see below), passing paths as positional parameters (for example `sh -c 'cat > "$1"' sh <path>`), never interpolated into script text. |
 | Path translation | Paths inside the container are the canonical paths for language servers, Git, and agents; host paths are used only for local I/O shortcuts. |
 
 **Container requirements.** Bind-mounted paths need nothing in the container beyond what the
 tools themselves (language servers, `git`) need. Paths outside bind mounts need a POSIX `sh`
 and the utilities `cat`, `ls`, `mkdir`, `mv`, `rm`, `chmod`, and `test`, used only with
-POSIX options, so BusyBox and Alpine images work. via avoids `stat`, whose options differ
+POSIX options, so BusyBox and Alpine images work. vied avoids `stat`, whose options differ
 between GNU and BusyBox: sizes come from `ls -ln`, and change detection for these paths
 compares BLAKE3 content hashes. Images without a shell (distroless) support bind-mounted
 paths only; other paths fail with a clear error.
@@ -1445,7 +1445,7 @@ paths only; other paths fail with a clear error.
 - Processes are started from argument vectors. The only shell commands are those the user
   writes as shell code (`:!`, `shell`, `grepprg`, `makeprg`).
 - Arguments that are file names are preceded by `--` where the program supports it.
-- Child processes inherit the user's environment variables; via adds variables only from
+- Child processes inherit the user's environment variables; vied adds variables only from
   configuration and never logs their values.
 
 ---
@@ -1458,7 +1458,7 @@ paths only; other paths fail with a clear error.
   initialization options, settings, file types, and root markers. Built-in presets cover common
   servers (rust-analyzer, clangd, gopls, basedpyright, typescript-language-server,
   lua-language-server, bash-language-server, taplo, yaml-language-server, marksman). Presets
-  only name commands; via installs nothing.
+  only name commands; vied installs nothing.
 - **Instances** are keyed by (environment, server name, project root). The root is found by
   walking up from the file to the first root marker, through the environment.
 - **Spawning** happens through the environment, so remote and container servers run where the
@@ -1466,7 +1466,7 @@ paths only; other paths fail with a clear error.
 - **Restart:** a crashed server restarts with exponential backoff up to a limit;
   `:Lsp info`, `:Lsp restart`, `:Lsp stop`, and `:Lsp log` manage servers.
 - **Shutdown** sends `shutdown` and `exit`, then kills the process after a timeout.
-- **Trust:** via starts no language servers in a project root the user has not trusted
+- **Trust:** vied starts no language servers in a project root the user has not trusted
   ([§17.1](#171-files-and-precedence), D29), because servers can run project code (for
   example, rust-analyzer runs build scripts and procedural macros).
 
@@ -1478,7 +1478,7 @@ paths only; other paths fail with a clear error.
 
 ### 11.3 Positions
 
-- via advertises `general.positionEncodings: ["utf-8", "utf-16"]` (LSP 3.17). With UTF-8,
+- vied advertises `general.positionEncodings: ["utf-8", "utf-16"]` (LSP 3.17). With UTF-8,
   positions map directly to `(LineIdx, ByteCol)`.
 - With UTF-16 (the protocol default), positions are converted through the line's text; the
   cost is proportional to line length.
@@ -1534,7 +1534,7 @@ Default keys follow Neovim's LSP defaults, which many Vim users already know.
 
 ### 12.1 Approach
 
-via runs the `git` command-line program in the buffer's environment (D18). This gives the same
+vied runs the `git` command-line program in the buffer's environment (D18). This gives the same
 behavior locally, over SSH, and in containers without a Git library on each side, and respects
 the user's Git configuration, hooks, and file system monitors. If `git` is missing in an
 environment, Git features are disabled there with a message.
@@ -1569,7 +1569,7 @@ Staging, committing, and history views are deferred (D15).
 
 ## 13. Diff Mode
 
-- **Entry points:** `via -d file1 file2 [file3 [file4]]`, `:diffthis`, `:diffsplit`,
+- **Entry points:** `vied -d file1 file2 [file3 [file4]]`, `:diffthis`, `:diffsplit`,
   `:diffoff`, `:diffupdate`.
 - **Algorithm:** `imara-diff` histogram line diff, plus a character-level diff within changed
   lines for `DiffText` highlighting. `diffopt` supports `iwhite`, `iwhiteall`, `icase`,
@@ -1631,7 +1631,7 @@ file with an open modified buffer asks first.
 | Recent files | `:Pick recent` | From persistent state |
 | Live grep | `:Pick grep` | Runs `grepprg` on each query change, latest wins |
 | Document / workspace symbols | `:Pick symbols` | LSP |
-| Commands | `:Pick commands` | Ex commands and via actions |
+| Commands | `:Pick commands` | Ex commands and vied actions |
 | Quickfix | `:Pick quickfix` | |
 | Help topics | `:Pick help` | |
 
@@ -1665,9 +1665,9 @@ or tab; `<C-q>` sends all results to the quickfix list.
 
 ### 16.1 Model
 
-`via` is an ACP client (D14). It speaks the stable ACP protocol version 1 over JSON-RPC on the
+`vied` is an ACP client (D14). It speaks the stable ACP protocol version 1 over JSON-RPC on the
 agent's stdin and stdout, using the official Rust SDK, the `agent-client-protocol` crate
-(Apache-2.0). Agents bring their own models, authentication, and tools; via provides the
+(Apache-2.0). Agents bring their own models, authentication, and tools; vied provides the
 user interface, file access (including unsaved buffer contents), terminals, and permission
 prompts.
 
@@ -1691,8 +1691,8 @@ credentials must be available in that environment (see [§27](#27-open-questions
 
 ### 16.3 Protocol usage
 
-| ACP message | via behavior |
-|-------------|--------------|
+| ACP message | vied behavior |
+|-------------|---------------|
 | `initialize` | Advertise client capabilities: `fs.readTextFile`, `fs.writeTextFile`, `terminal`. |
 | `authenticate` | When the agent requires it, offer the agent's authentication methods; methods that need a browser or terminal run with the TUI suspended. |
 | `session/new` | Working directory is the project root in the agent's environment. |
@@ -1704,7 +1704,7 @@ credentials must be available in that environment (see [§27](#27-open-questions
 | `session/set_mode` | `:Agent mode {mode}` when the agent offers modes. |
 | `fs/read_text_file` | Serve the buffer's current text (including unsaved changes) if the file is open; otherwise read through the environment. Honors `line` and `limit`. |
 | `fs/write_text_file` | Apply to the buffer and save to disk once permitted ([§16.5](#165-reviewing-agent-changes)). |
-| `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | Run the command in the project environment from an argument vector, stream output into the pane, enforce the output byte limit. Requires confirmation unless allowed for the session. After the command exits, via checks project buffers for external changes (`checktime`). |
+| `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release` | Run the command in the project environment from an argument vector, stream output into the pane, enforce the output byte limit. Requires confirmation unless allowed for the session. After the command exits, vied checks project buffers for external changes (`checktime`). |
 
 ### 16.4 Pane layout and interaction
 
@@ -1740,13 +1740,13 @@ credentials must be available in that environment (see [§27](#27-open-questions
 ### 16.5 Reviewing agent changes
 
 Agents expect their edits to be on disk: they run builds and tests and use their own tools
-(search, `git diff`) right after editing. via therefore saves agent edits immediately and keeps
+(search, `git diff`) right after editing. vied therefore saves agent edits immediately and keeps
 them reversible (D25).
 
 ```mermaid
 sequenceDiagram
     participant A as Agent
-    participant V as via (ACP client)
+    participant V as vied (ACP client)
     participant D as Buffer and disk
     participant U as User
     A->>V: session/request_permission (edit src/lib.rs)
@@ -1767,14 +1767,14 @@ sequenceDiagram
 ```
 
 - **Permission.** A write is accepted when the user granted permission for an edit in the
-  current turn (`session/request_permission`). Otherwise via asks before writing, showing the
+  current turn (`session/request_permission`). Otherwise vied asks before writing, showing the
   file and a summary of the change. Per-agent configuration can allow writes for a whole
   session.
-- **Clean start.** When the user sends a prompt while project buffers have unsaved changes, via
+- **Clean start.** When the user sends a prompt while project buffers have unsaved changes, vied
   offers to save them first. An agent write to a file that still has unsaved user changes,
   from before or during the turn, asks which version to keep, so an agent's save never writes
   the user's unreviewed edits.
-- **Pre-turn snapshot.** On the first write to a file in a turn, via records the file's
+- **Pre-turn snapshot.** On the first write to a file in a turn, vied records the file's
   content before the turn, or that the file did not exist.
 - **Write path.** Each write becomes one transaction in the file's buffer (loading the file as
   a buffer if needed), tagged with the agent turn, and the buffer is then saved atomically
@@ -1783,7 +1783,7 @@ sequenceDiagram
   each pre-turn snapshot with the current buffer; `do` and `dp` move individual hunks.
 - **Accept and reject.** Accepting drops the snapshots. Rejecting restores every file the
   agent wrote in that turn, in the buffer and on disk, as one undo step per file, and deletes
-  files the agent created. With `review = "always"` (the default), via asks for a decision when
+  files the agent created. With `review = "always"` (the default), vied asks for a decision when
   the turn ends; with `review = "on-demand"`, changes stay until the user reviews them.
 - **Limits.** Rejecting covers only writes made through ACP. Files changed by commands the
   agent ran (formatters, code generators) or by the agent's own tools are picked up by
@@ -1796,7 +1796,7 @@ sequenceDiagram
 - Protocol version mismatch: reported with both versions.
 - Agent process exit: the session is marked ended, its stderr tail is shown, and
   `:Agent restart` starts a new process (and loads the session if the agent supports it).
-- Hung requests: cancellable from the pane; via never blocks the editor waiting for an agent.
+- Hung requests: cancellable from the pane; vied never blocks the editor waiting for an agent.
 
 ---
 
@@ -1807,8 +1807,8 @@ sequenceDiagram
 | Priority (low to high) | Source |
 |------------------------|--------|
 | 1 | Built-in defaults |
-| 2 | User configuration: `$XDG_CONFIG_HOME/via/config.toml` (default `~/.config/via/config.toml` on Linux and macOS) |
-| 3 | Project configuration: `.via/config.toml` in the project root, only when the project is trusted |
+| 2 | User configuration: `$XDG_CONFIG_HOME/vied/config.toml` (default `~/.config/vied/config.toml` on Linux and macOS) |
+| 3 | Project configuration: `.vied/config.toml` in the project root, only when the project is trusted |
 | 4 | Command-line options |
 | 5 | Runtime changes with `:set` and `:map` |
 
@@ -1817,16 +1817,16 @@ and macOS.
 
 **Project trust** (D29). Language servers can run project code when they start (for example,
 rust-analyzer runs build scripts and procedural macros), and a project configuration can set
-language server, agent, and `make` commands. via therefore asks once per project root, the
-first time a language server would start there or a `.via/config.toml` exists, whether to
+language server, agent, and `make` commands. vied therefore asks once per project root, the
+first time a language server would start there or a `.vied/config.toml` exists, whether to
 trust the project.
 
 - **Untrusted** projects get editing, highlighting, Git, and search, but no language servers
   and no project configuration. `:Trust` changes the decision later.
 - **Trusted** projects record the environment and project root for language servers and,
-  separately, the BLAKE3 hash of `.via/config.toml` at approval time, along with a copy of the
+  separately, the BLAKE3 hash of `.vied/config.toml` at approval time, along with a copy of the
   approved file. If the configuration file changes (for example after `git pull` or checking
-  out a branch), via ignores it until the user approves it again: `:Trust` then shows the
+  out a branch), vied ignores it until the user approves it again: `:Trust` then shows the
   differences from the approved copy and asks.
 - Trust records live in persistent state ([§18](#18-persistent-state)); `:Trust show` lists
   them and `:Trust revoke` removes them.
@@ -1857,7 +1857,7 @@ trust the project.
 Configuration is parsed in two stages, so one mistake does not discard the rest of the file:
 
 1. The file is parsed into a `toml` table that keeps source spans. A TOML syntax error stops
-   here: via uses the defaults for the whole file and reports the error.
+   here: vied uses the defaults for the whole file and reports the error.
 2. Each section is deserialized on its own into a `serde` struct that rejects unknown keys
    (`deny_unknown_fields`). A section with an error falls back to its defaults. Entries in
    `[editor]` and `[keymap.*]` are validated one by one through the option registry and the
@@ -1872,16 +1872,16 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
 
 | Data | Location | Format |
 |------|----------|--------|
-| Registers (except `+`, `*`), global and file marks, last positions, jump lists, change lists, command and search history, recent files, trust records | `$XDG_STATE_HOME/via/state.json` | Versioned JSON |
-| Approved project configurations | `$XDG_STATE_HOME/via/trust/` | Copies of approved files |
-| Undo trees | `$XDG_STATE_HOME/via/undo/<BLAKE3 hash of location>` | Magic number and format version, then serde data (see [§27](#27-open-questions)) |
-| Recovery data | `$XDG_STATE_HOME/via/recovery/`; `$XDG_RUNTIME_DIR/via/recovery/` for skip-list paths | Snapshot plus append-only journal ([§5.7](#57-crash-recovery)) |
-| Logs | `$XDG_STATE_HOME/via/log/` | Text |
-| Caches | `$XDG_CACHE_HOME/via/` | Implementation-defined |
+| Registers (except `+`, `*`), global and file marks, last positions, jump lists, change lists, command and search history, recent files, trust records | `$XDG_STATE_HOME/vied/state.json` | Versioned JSON |
+| Approved project configurations | `$XDG_STATE_HOME/vied/trust/` | Copies of approved files |
+| Undo trees | `$XDG_STATE_HOME/vied/undo/<BLAKE3 hash of location>` | Magic number and format version, then serde data (see [§27](#27-open-questions)) |
+| Recovery data | `$XDG_STATE_HOME/vied/recovery/`; `$XDG_RUNTIME_DIR/vied/recovery/` for skip-list paths | Snapshot plus append-only journal ([§5.7](#57-crash-recovery)) |
+| Logs | `$XDG_STATE_HOME/vied/log/` | Text |
+| Caches | `$XDG_CACHE_HOME/vied/` | Implementation-defined |
 
 - **Stable names and hashes** (D37): file names and content fingerprints use BLAKE3, never
   Rust's `DefaultHasher`, whose output is not stable across processes or Rust versions.
-- **Concurrency:** several via instances can run at once. On write, each instance re-reads the
+- **Concurrency:** several vied instances can run at once. On write, each instance re-reads the
   state file and merges entries by timestamp (as Vim's viminfo and Neovim's shada do), then
   writes atomically.
 - **Skip list** (D38): `persist.skip` lists path patterns whose files get no undo file, marks,
@@ -1900,15 +1900,15 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
 ## 19. Logging and Diagnostics
 
 - `tracing` with `tracing-appender` writes rotating logs to the state directory. The level comes
-  from configuration, `--log-level`, or the `VIA_LOG` environment variable (default `warn`).
+  from configuration, `--log-level`, or the `VIED_LOG` environment variable (default `warn`).
 - Release builds enable `contracts/override_log` (`AGENTS.md` §7.1), which reports contract
-  violations through the `log` crate. via depends on `log` and keeps `tracing-subscriber`'s
+  violations through the `log` crate. vied depends on `log` and keeps `tracing-subscriber`'s
   default `tracing-log` feature, so initializing the subscriber with `try_init()` also installs
   the `log`-to-`tracing` bridge, and contract violations reach the log file.
 - User-facing messages go to the message area and `:messages`, not the log, and vice versa.
 - Logs never contain file contents, credentials, or agent conversation text at default levels;
   traces that include them require the `trace` level.
-- On panic, via's hook writes final recovery snapshots from the recovery registry
+- On panic, vied's hook writes final recovery snapshots from the recovery registry
   ([§5.7](#57-crash-recovery)) and a crash report (backtrace, version, recent log lines) to
   the state directory; ratatui's hook restores the terminal.
 - `:Lsp log` and `:Agent log` show the captured stderr of language servers and agents.
@@ -1922,7 +1922,7 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
 - Errors become user messages at the boundary between services and the core. A failed effect
   never crashes the editor or discards buffers.
 - Messages follow Vim's style and numbers where an equivalent exists (`E37: No write since
-  last change`), and otherwise use a `via:` prefix with the failing operation, its target, and
+  last change`), and otherwise use a `vied:` prefix with the failing operation, its target, and
   the cause.
 - Contract violations are bugs. In debug and test builds they panic, and the panic hook
   writes recovery data first ([§5.7](#57-crash-recovery)). In release builds they are logged
@@ -1942,8 +1942,8 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
 | Shell injection through file names | Processes start from argument vectors; `--` before file names; shell commands quote expanded names ([§7.6](#76-shell-commands-and-filters), [§10.5](#105-process-execution-rules)). |
 | Man-in-the-middle on SSH | Strict host-key checking; never disabled ([§10.3](#103-ssh-environment)). |
 | Agents modifying files or running commands without consent | Permission prompts; writes not covered by a granted permission are confirmed; every agent write can be rejected, restoring buffer and disk; commands require confirmation ([§16](#16-ai-agent-pane)). |
-| Prompt injection through files an agent reads | Agents cannot act without the user's permission flow; via does not auto-approve on the agent's behalf. |
-| Credential leakage | via never stores provider credentials (agents do); environment variable values and conversation text are excluded from logs; state files are 0600. |
+| Prompt injection through files an agent reads | Agents cannot act without the user's permission flow; vied does not auto-approve on the agent's behalf. |
+| Credential leakage | vied never stores provider credentials (agents do); environment variable values and conversation text are excluded from logs; state files are 0600. |
 | Secrets persisted in undo files, history, or recovery data | Skip list for temporary and shared-memory paths; their recovery data stays in the runtime directory; state files are 0600 ([§18](#18-persistent-state)). |
 | Data loss from failed writes | Atomic save with temporary file and rename; in-place writes keep a backup until success ([§5.6](#56-loading-and-saving-files)). |
 | Pathological regular expressions | Backtrack limit; searches run off the UI thread and are cancellable. |
@@ -2002,7 +2002,7 @@ behavior uses paused tokio time.
 Following `AGENTS.md` §3 (D31):
 
 ```text
-via/
+vied/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs            # arguments, runtime, terminal; calls into the library
@@ -2043,7 +2043,7 @@ via/
 ```
 
 If compile times or boundary enforcement become a problem, the modules map directly onto a
-Cargo workspace of crates (`via-core`, `via-services`, `via-ui`, `via`); see
+Cargo workspace of crates (`vied-core`, `vied-services`, `vied-ui`, `vied`); see
 [§27](#27-open-questions).
 
 ### 24.2 Dependencies
@@ -2092,10 +2092,10 @@ The core stack (`AGENTS.md` §8.3) is approved. Crates marked **proposed** need 
 | `insta` (dev) | 1.x | Apache-2.0 | Snapshot tests | Proposed |
 
 All licenses listed are compatible with AGPL-3.0. The Claude ACP adapter (Apache-2.0) and the
-Antigravity CLI are separate programs that via launches, not linked dependencies.
+Antigravity CLI are separate programs that vied launches, not linked dependencies.
 
 **Native code.** tree-sitter and the grammar crates compile C (and some C++) sources with the
-`cc` crate, so building via requires a C/C++ toolchain in development, CI, and release builds.
+`cc` crate, so building vied requires a C/C++ toolchain in development, CI, and release builds.
 These C sources are outside `cargo audit`'s RustSec coverage; grammar versions are pinned in
 `Cargo.lock` and updated deliberately, with their changes reviewed.
 
@@ -2114,7 +2114,7 @@ Each milestone ends with all `AGENTS.md` §15 checks passing and documentation u
 | **M4: Quickfix and jobs** | Quickfix and location lists, `:grep`, `:make`, error formats, job management. | Built-in error formats parse fixture outputs. |
 | **M5: LSP** | Server lifecycle, document sync, diagnostics, completion, hover, navigation, rename, code actions, formatting, symbols. | Works with rust-analyzer, clangd, and gopls in integration tests. |
 | **M6: Git and diff mode** | Diff mode; Git status, signs, hunks, blame, index diff. | Diff mode matches Vim on fixture files; Git features work on test repositories. |
-| **Checkpoint: self-hosting** | Maintainers use via for their daily work on via itself (local editing, LSP, Git, diff mode); defects found are fixed before M7. | Two weeks of daily use without data loss or blocking defects. |
+| **Checkpoint: self-hosting** | Maintainers use vied for their daily work on vied itself (local editing, LSP, Git, diff mode); defects found are fixed before M7. | Two weeks of daily use without data loss or blocking defects. |
 | **M7: Remote environments** | SSH environment; devcontainer attach and start; remote LSP, Git, grep. | Full feature set works against an SSH server and a devcontainer in CI. |
 | **M8: AI agent pane** | ACP client; pane UI; permissions; agent edits saved with pre-turn snapshots, review in diff mode, and reject; terminals with `checktime`; presets for Antigravity and Claude. | End-to-end tests with a fake ACP agent, including reject after an agent-run command; manual verification with both presets. |
 | **M9: Persistence and 1.0** | Persistent undo and state; trust management; help documentation; performance tuning against NFRs; packaging. | All NFR targets met or revised; 1.0 release. |
@@ -2149,7 +2149,7 @@ The hex editing mode (D33) follows in a 1.x release.
 
 | # | Question | Proposed answer |
 |---|----------|-----------------|
-| Q1 | How should SSH interactive authentication (passwords, one-time codes, security keys) work? | Implement an `SSH_ASKPASS` helper: via starts `ssh` with `SSH_ASKPASS` pointing to itself in a helper mode and `SSH_ASKPASS_REQUIRE=force` (OpenSSH 8.4 and later; without it, `ssh` ignores `SSH_ASKPASS` while a terminal is attached). The helper relays prompts to the running editor over a local socket and shows them in the UI. |
+| Q1 | How should SSH interactive authentication (passwords, one-time codes, security keys) work? | Implement an `SSH_ASKPASS` helper: vied starts `ssh` with `SSH_ASKPASS` pointing to itself in a helper mode and `SSH_ASKPASS_REQUIRE=force` (OpenSSH 8.4 and later; without it, `ssh` ignores `SSH_ASKPASS` while a terminal is attached). The helper relays prompts to the running editor over a local socket and shows them in the UI. |
 | Q2 | How do agents get credentials on SSH hosts and in containers? | Document that agents must be installed and signed in within that environment; consider forwarding `ANTHROPIC_API_KEY`-style variables only when configured per agent. |
 | Q3 | Is the remote naming syntax (`ssh://`, `container://`) acceptable? | Yes as proposed; also accept host aliases from `~/.ssh/config`. |
 | Q5 | Which format for undo files: JSON or a compact binary format? | Start with versioned JSON behind a magic number and format version, so a later switch to a compact or compressed format (needs a dependency) keeps users' history. |
@@ -2171,7 +2171,7 @@ The hex editing mode (D33) follows in a 1.x release.
 
 ---
 
-## Appendix A: Default Key Bindings for via Features
+## Appendix A: Default Key Bindings for vied Features
 
 Vim's own bindings are unchanged except where noted in [§6.8](#68-documented-deviations-from-vim).
 `<Leader>` defaults to `\`.
@@ -2204,7 +2204,7 @@ Vim's own bindings are unchanged except where noted in [§6.8](#68-documented-de
 ## Appendix B: Example Configuration
 
 ```toml
-# ~/.config/via/config.toml
+# ~/.config/vied/config.toml
 leader = " "
 
 [editor]
@@ -2295,3 +2295,4 @@ idle_disconnect_minutes = 30
 |------|---------|
 | 2026-12-13 | Initial draft. |
 | 2026-12-14 | Revised after design review. Decided: LF-only buffer text with `crlf(false)` searches (D32); `binary` option in 1.0, hex mode in 1.x (D33); agent edits saved to disk and rejectable (D25, [§16.5](#165-reviewing-agent-changes)); edit journal for crash recovery (D26, [§5.7](#57-crash-recovery)); one trust decision per project covering language servers, with config approval tied to its hash (D29, [§17.1](#171-files-and-precedence)); `mouse=nvi`. Added: release-mode contracts and fail-safe boundaries (D34, [§5.3](#53-edits-transactions-and-change-sets)); non-blocking dispatch and interruptible long-running commands ([§4.7](#47-dispatch-and-backpressure), [§4.8](#48-long-running-commands-and-interrupts)); synchronous command searches (D36, [§7.4](#74-search)); recovery registry for the panic hook; terminal handoff that stops the input reader ([§8.5](#85-terminal-features)); streaming environment I/O and container requirements ([§10.1](#101-the-environment-abstraction), [§10.4](#104-devcontainer-environment)); two-stage configuration validation ([§17.3](#173-validation)); persistence skip list (D38, [§18](#18-persistent-state)); OSC 52 output rules ([§6.5](#65-registers-and-clipboard)); character-boundary checks and blockwise edits across wide characters ([§5.3](#53-edits-transactions-and-change-sets), [§6.4](#64-command-catalog)); `log`, `bytes`, and `blake3` dependencies; self-hosting checkpoint ([§25](#25-roadmap)). |
+| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). |
