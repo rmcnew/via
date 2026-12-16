@@ -22,6 +22,8 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::core::violation;
+
 pub use crate::core::location::{EnvId, EnvPath, Location, PathError};
 pub use local::LocalEnv;
 
@@ -181,7 +183,9 @@ pub struct FileStat {
     pub modified: Option<SystemTime>,
     /// Its POSIX permission bits.
     pub mode: u32,
-    /// Whether nobody may write it (no write permission bits).
+    /// Whether the user may not write it, as Vim decides 'readonly': the file has no write
+    /// permission bits, or the system denies the user write access. Environments without
+    /// access checks use the permission bits alone.
     pub read_only: bool,
 }
 
@@ -459,7 +463,9 @@ pub trait Environment: Send + Sync + fmt::Debug {
     /// The identifier used in locations and the status line.
     fn id(&self) -> EnvId;
 
-    /// Opens a file for reading as a stream of chunks.
+    /// Opens a regular file for reading as a stream of chunks. A directory fails with
+    /// [`EnvErrorKind::IsADirectory`] and other kinds of file (FIFOs, sockets, devices) with
+    /// [`EnvErrorKind::InvalidInput`], without being read.
     fn read_stream<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<ByteStream, EnvError>>;
 
     /// Returns a file's metadata, following symbolic links.
@@ -532,11 +538,13 @@ impl EnvHandle {
         self.env.id()
     }
 
-    /// Opens a file as a stream of chunks.
+    /// Opens a regular file as a stream of chunks.
     ///
     /// # Errors
     ///
-    /// Returns [`EnvError`] if the file cannot be opened.
+    /// Returns [`EnvError`] if the file cannot be opened, of kind
+    /// [`EnvErrorKind::IsADirectory`] for a directory and [`EnvErrorKind::InvalidInput`] for
+    /// other kinds of file that are not regular files.
     pub async fn read_stream(&self, path: &EnvPath) -> Result<ByteStream, EnvError> {
         self.env.read_stream(path).await
     }
@@ -546,19 +554,35 @@ impl EnvHandle {
     /// # Errors
     ///
     /// Returns [`EnvError`] if the file cannot be read, or one of kind
-    /// [`EnvErrorKind::TooLarge`] if it is larger than `limit`.
+    /// [`EnvErrorKind::TooLarge`] if it is larger than `limit`. In release builds, where the
+    /// contract below is not checked, a zero `limit` returns an error of kind
+    /// [`EnvErrorKind::InvalidInput`].
     ///
     /// # Panics
     ///
     /// In debug and test builds, panics if `limit` is zero (contract violation).
     pub async fn read_to_end(&self, path: &EnvPath, limit: usize) -> Result<Vec<u8>, EnvError> {
         check_read_limit(limit);
+        if limit == 0 {
+            violation::report(
+                "EnvHandle::read_to_end",
+                "a read limit is at least one byte",
+            );
+            return Err(EnvError::new(
+                EnvOp::Read,
+                Some(path),
+                EnvErrorKind::InvalidInput,
+                "the read limit is zero",
+            ));
+        }
         let result = async {
             let mut stream = self.env.read_stream(path).await?;
             let mut data = Vec::new();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk?;
-                if data.len() + chunk.len() > limit {
+                // `data` never exceeds `limit`, so the room left cannot underflow, and unlike
+                // `data.len() + chunk.len()` the comparison cannot overflow.
+                if chunk.len() > limit.saturating_sub(data.len()) {
                     return Err(EnvError::new(
                         EnvOp::Read,
                         Some(path),
@@ -632,13 +656,24 @@ impl EnvHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`EnvError`] if the process cannot be started.
+    /// Returns [`EnvError`] if the process cannot be started. In release builds, where the
+    /// contract below is not checked, a command with no program returns an error of kind
+    /// [`EnvErrorKind::InvalidInput`].
     ///
     /// # Panics
     ///
     /// In debug and test builds, panics if the command has no program (contract violation).
     pub async fn spawn(&self, command: &CommandSpec) -> Result<Child, EnvError> {
         check_command(command);
+        if command.program().is_empty() {
+            violation::report("EnvHandle::spawn", "a process has a program to run");
+            return Err(EnvError::new(
+                EnvOp::Spawn,
+                None,
+                EnvErrorKind::InvalidInput,
+                "the command has no program",
+            ));
+        }
         self.env.spawn(command).await
     }
 }

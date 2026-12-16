@@ -9,9 +9,9 @@
 //!
 //! Errors carry the file, line, column, and key path, and are shown after startup; they never
 //! stop vied from starting. Each subsystem adds its own section in the phase that introduces
-//! it; this module covers `[editor]`, `leader`, and `[log]`.
+//! it; this module covers `[editor]`, `leader`, `[files]`, and `[log]`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
@@ -21,9 +21,13 @@ use toml::Spanned;
 use crate::core::keymap::{KeyInput, NotationContext, parse_keys};
 use crate::core::options::{OptionId, OptionStore, RawOptionValue};
 use crate::env::{EnvErrorKind, EnvHandle, EnvPath};
+use crate::files::{DEFAULT_MAX_FILE_SIZE, MIB};
 
 /// The largest configuration file vied reads.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// The largest value of `[files] max_file_size_mib`: 1 TiB.
+const MAX_FILE_SIZE_MIB: u64 = 1024 * 1024;
 
 /// How much vied logs (`[log] level`, `--log-level`, `VIED_LOG`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -79,6 +83,8 @@ pub struct Config {
     pub leader: KeyInput,
     /// `[log] level`, if set.
     pub log_level: Option<LogLevel>,
+    /// The largest file vied reads, in bytes (`[files] max_file_size_mib`).
+    pub max_file_size: u64,
 }
 
 impl Default for Config {
@@ -87,6 +93,7 @@ impl Default for Config {
             options: OptionStore::default(),
             leader: NotationContext::default().leader,
             log_level: None,
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
         }
     }
 }
@@ -183,8 +190,20 @@ struct LogOnly {
     log: Option<LogSection>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilesSection {
+    max_file_size_mib: Option<Spanned<i64>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FilesOnly {
+    #[serde(default)]
+    files: Option<FilesSection>,
+}
+
 /// The sections and keys this version understands.
-const KNOWN_KEYS: &[&str] = &["editor", "leader", "log"];
+const KNOWN_KEYS: &[&str] = &["editor", "files", "leader", "log"];
 
 /// Parses and checks configuration text; `file` names the file in error messages.
 ///
@@ -267,13 +286,28 @@ pub fn parse(text: &str, file: &str) -> (Config, Vec<ConfigError>) {
     if top.contains_key("editor") {
         match toml::from_str::<EditorOnly>(text) {
             Ok(section) => {
-                for (name, value) in &section.editor {
+                // In file order, so that of two entries for the same option (`ts` and
+                // `tabstop`), the first applies and the second is reported.
+                let mut entries: Vec<_> = section.editor.iter().collect();
+                entries.sort_by_key(|(_, value)| value.span().start);
+                let mut seen: HashMap<OptionId, (&str, usize)> = HashMap::new();
+                for (name, value) in entries {
                     let key = format!("editor.{name}");
                     let span = value.span();
                     let Some(id) = OptionId::from_name(name) else {
                         errors.push(invalid(span, key, format!("E518: Unknown option: {name}")));
                         continue;
                     };
+                    if let Some((first, line)) = seen.get(&id) {
+                        let message = format!(
+                            "`{first}` on line {line} already sets the {} option; \
+                             this entry is ignored",
+                            id.def().name()
+                        );
+                        errors.push(invalid(span, key, message));
+                        continue;
+                    }
+                    seen.insert(id, (name.as_str(), line_col(text, span.start).0));
                     let raw = match value.get_ref() {
                         toml::Value::Boolean(b) => RawOptionValue::Bool(*b),
                         toml::Value::Integer(n) => RawOptionValue::Integer(*n),
@@ -311,6 +345,32 @@ pub fn parse(text: &str, file: &str) -> (Config, Vec<ConfigError>) {
             Err(e) => {
                 let span = e.span().unwrap_or(0..0);
                 errors.push(invalid(span, "editor".into(), e.message().to_string()));
+            }
+        }
+    }
+
+    if top.contains_key("files") {
+        match toml::from_str::<FilesOnly>(text) {
+            Ok(FilesOnly {
+                files: Some(section),
+            }) => {
+                if let Some(mib) = section.max_file_size_mib {
+                    match u64::try_from(*mib.get_ref()) {
+                        Ok(value @ 1..=MAX_FILE_SIZE_MIB) => {
+                            config.max_file_size = value.saturating_mul(MIB);
+                        }
+                        _ => errors.push(invalid(
+                            mib.span(),
+                            "files.max_file_size_mib".into(),
+                            format!("must be between 1 and {MAX_FILE_SIZE_MIB}"),
+                        )),
+                    }
+                }
+            }
+            Ok(FilesOnly { files: None }) => {}
+            Err(e) => {
+                let span = e.span().unwrap_or(0..0);
+                errors.push(invalid(span, "files".into(), e.message().to_string()));
             }
         }
     }
@@ -360,9 +420,57 @@ mod tests {
         assert_eq!(
             messages(&errors),
             [
-                "c.toml:5:9: editor.mouse: E474: Invalid argument: mouse=z (unknown flag `z`)",
                 "c.toml:3:11: editor.tabstop: E474: Invalid argument: tabstop=0 (must be between 1 and 9999)",
+                "c.toml:5:9: editor.mouse: E474: Invalid argument: mouse=z (unknown flag `z`)",
             ]
+        );
+    }
+
+    #[test]
+    fn an_option_set_twice_under_different_names_is_reported() {
+        // Finding M0-1.6: `ts` and `tabstop` both set 'tabstop', and which one applied
+        // depended on the names' sort order.
+        let text = "[editor]\ntabstop = 4\nnumber = true\nts = 2\nnu = false\n";
+        let (config, errors) = parse(text, "c.toml");
+        let ctx = OptionContext::default();
+        assert_eq!(config.options.number(OptionId::TabStop, ctx), 4);
+        assert!(config.options.flag(OptionId::Number, ctx));
+        assert_eq!(
+            messages(&errors),
+            [
+                "c.toml:4:6: editor.ts: `tabstop` on line 2 already sets the tabstop option; \
+                 this entry is ignored",
+                "c.toml:5:6: editor.nu: `number` on line 3 already sets the number option; \
+                 this entry is ignored",
+            ]
+        );
+        // The short name first: it applies and the full name is reported.
+        let (config, errors) = parse("[editor]\nts = 2\ntabstop = 4\n", "c.toml");
+        assert_eq!(config.options.number(OptionId::TabStop, ctx), 2);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    #[test]
+    fn the_file_size_limit_is_read_and_checked() {
+        let (config, errors) = parse("[files]\nmax_file_size_mib = 16\n", "c");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(config.max_file_size, 16 * MIB);
+        assert_eq!(Config::default().max_file_size, DEFAULT_MAX_FILE_SIZE);
+        for bad in ["0", "-1", "1048577"] {
+            let (config, errors) = parse(&format!("[files]\nmax_file_size_mib = {bad}\n"), "c");
+            assert_eq!(config.max_file_size, DEFAULT_MAX_FILE_SIZE, "{bad}");
+            assert_eq!(
+                messages(&errors),
+                ["c:2:21: files.max_file_size_mib: must be between 1 and 1048576"],
+                "{bad}"
+            );
+        }
+        let (_, errors) = parse("[files]\nmax_size = 1\n", "c");
+        assert!(
+            messages(&errors)
+                .first()
+                .is_some_and(|m| m.contains("files: unknown field `max_size`")),
+            "{errors:?}"
         );
     }
 

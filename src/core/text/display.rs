@@ -24,7 +24,12 @@ const CARET_FORMS: [&str; 32] = [
 /// characters that are invisible or that make a terminal reorder text.
 ///
 /// This is Vim's list of non-printable ranges (`utf_printable()`), plus the Arabic letter mark
-/// U+061C and the line and paragraph separators U+2028 and U+2029 (G15).
+/// U+061C, the line and paragraph separators U+2028 and U+2029 (G15), and two invisible ranges
+/// that can carry hidden text: the tag characters U+E0000 to U+E007F, which mirror ASCII, and
+/// the Variation Selectors Supplement U+E0100 to U+E01EF, which can encode arbitrary bytes after
+/// any character. Showing them costs some legitimate text its intended look: emoji tag
+/// sequences (the flags of England, Scotland, and Wales) and ideographic variation sequences
+/// (CJK glyph variants) appear in visible form; hidden text is the greater risk.
 const UNPRINTABLE_RANGES: &[(u32, u32)] = &[
     (0x061c, 0x061c),
     (0x070f, 0x070f),
@@ -35,6 +40,8 @@ const UNPRINTABLE_RANGES: &[(u32, u32)] = &[
     (0xfeff, 0xfeff),
     (0xfff9, 0xfffb),
     (0xfffe, 0xffff),
+    (0xe0000, 0xe007f),
+    (0xe0100, 0xe01ef),
 ];
 
 /// Returns `true` if `c` must not be sent to the terminal as is.
@@ -283,6 +290,23 @@ mod tests {
             let c = char::from_u32(cp).expect("C1 code points are valid chars");
             assert_eq!(visible_form(c), Some(Cow::Owned(format!("<{cp:02x}>"))));
         }
+    }
+
+    #[test]
+    fn tag_characters_and_supplementary_variation_selectors_are_hex() {
+        // Finding M0-3.5: both ranges are invisible and can smuggle text past a reader.
+        for cp in [0xe0000, 0xe0001, 0xe0041, 0xe007f, 0xe0100, 0xe01ef] {
+            let c = char::from_u32(cp).expect("valid code point");
+            assert!(is_unprintable(c), "{cp:#x}");
+            assert_eq!(visible_form(c), Some(Cow::Owned(format!("<{cp:04x}>"))));
+        }
+        // The code points just outside the ranges are not affected.
+        for cp in [0xe0080, 0xe01f0] {
+            let c = char::from_u32(cp).expect("valid code point");
+            assert!(!is_unprintable(c), "{cp:#x}");
+        }
+        // "hi" hidden in tag characters after a visible word.
+        assert_eq!(make_visible("ok\u{e0068}\u{e0069}"), "ok<e0068><e0069>");
     }
 
     #[test]

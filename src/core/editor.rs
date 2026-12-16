@@ -22,8 +22,13 @@ use crate::core::layout::Window;
 use crate::core::location::Location;
 use crate::core::options::{OptionContext, OptionId, OptionStore, OptionValue};
 use crate::core::text::{
-    DisplayCol, LineIdx, Position, Text, byte_col_at, display_col_of, first_non_blank, wrapped_rows,
+    CellContent, DisplayCol, LineIdx, Position, Text, byte_col_at, cell_at, display_col_of,
+    first_non_blank, is_grapheme_boundary, wrapped_rows,
 };
+
+/// The longest command line, in bytes. Longer input is ignored, so that a stuck key or a
+/// huge paste cannot grow it without limit.
+pub const MAX_COMMAND_LINE: usize = 64 * 1024;
 
 /// What kind of message is shown in the command-line area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +122,7 @@ pub struct Editor {
 impl Editor {
     /// Creates an editor showing an empty scratch buffer.
     #[must_use]
+    #[ensures(ret.cursor_is_valid(), "the cursor lies on a character of its buffer")]
     pub fn new(config: EditorConfig, clock: Arc<dyn Clock>) -> Self {
         let mut buffers = SlotMap::with_key();
         let scratch = buffers.insert_with_key(|id| Buffer::new(id, None));
@@ -141,34 +147,53 @@ impl Editor {
         editor
     }
 
-    /// Opens files: one buffer each, the window showing the first. Returns the effects that
-    /// read them.
+    /// Opens files: one buffer each, the window showing the first. Returns the effect that
+    /// reads the first file. As in Vim (`:help argument-list`), the other files are read when
+    /// their buffers are first shown, so opening many files never floods the file service.
+    ///
+    /// # Panics
+    ///
+    /// In debug and test builds, panics if opening leaves the cursor off a character of its
+    /// buffer, or asks to read more than one file (contract violations).
+    #[ensures(self.cursor_is_valid(), "the cursor lies on a character of its buffer")]
+    #[ensures(ret.len() <= 1, "only the file the window shows is read")]
     pub fn open(&mut self, locations: Vec<Location>) -> Vec<Effect> {
-        let mut effects = Vec::with_capacity(locations.len());
         let mut first = None;
         for location in locations {
             let id = self
                 .buffers
-                .insert_with_key(|id| Buffer::new(id, Some(location.clone())));
+                .insert_with_key(|id| Buffer::new(id, Some(location)));
             first.get_or_insert(id);
-            effects.push(Effect::LoadFile {
-                buffer: id,
-                location,
-            });
         }
-        if let Some(first) = first {
-            let previous = self.window.buffer();
-            self.window.set_buffer(first);
-            if self
-                .buffers
-                .get(previous)
-                .is_some_and(|b| b.location().is_none())
-            {
-                self.buffers.remove(previous);
-            }
-            self.redraw = true;
+        let Some(first) = first else {
+            return Vec::new();
+        };
+        let previous = self.window.buffer();
+        self.window.set_buffer(first);
+        if self
+            .buffers
+            .get(previous)
+            .is_some_and(|b| b.location().is_none())
+        {
+            self.buffers.remove(previous);
         }
-        effects
+        self.redraw = true;
+        self.start_load(first).into_iter().collect()
+    }
+
+    /// Marks a buffer's file as being read and returns the effect that reads it, if the buffer
+    /// has a file that has not been read.
+    fn start_load(&mut self, buffer: BufferId) -> Option<Effect> {
+        let buf = self.buffers.get_mut(buffer)?;
+        if buf.load_state() != LoadState::NotLoaded {
+            return None;
+        }
+        let location = buf.location()?.clone();
+        buf.set_load_state(LoadState::Loading {
+            bytes: 0,
+            total: None,
+        });
+        Some(Effect::LoadFile { buffer, location })
     }
 
     /// Shows messages, such as configuration errors found at startup.
@@ -224,8 +249,9 @@ impl Editor {
         }
     }
 
-    /// Returns `true` if the cursor lies on a character of its buffer, as Normal mode requires
-    /// (never past the end of a non-empty line).
+    /// Returns `true` if the cursor lies at the start of a grapheme cluster of its buffer, as
+    /// Normal mode requires (never inside a cluster, and never past the end of a non-empty
+    /// line).
     #[must_use]
     pub fn cursor_is_valid(&self) -> bool {
         let Some(buffer) = self.buffers.get(self.window.buffer()) else {
@@ -236,8 +262,11 @@ impl Editor {
         if !text.is_valid_position(pos) {
             return false;
         }
-        let len = text.line_len(pos.line).unwrap_or(0);
-        len == 0 || pos.col.get() < len
+        let Some(line) = text.line(pos.line) else {
+            return false;
+        };
+        let len = line.len_bytes();
+        len == 0 || (pos.col.get() < len && is_grapheme_boundary(line, pos.col.get()))
     }
 
     /// Returns and clears the flag that says the screen needs redrawing.
@@ -376,9 +405,15 @@ impl Editor {
         }
     }
 
+    /// Pastes the first line of `text` into the command line. A paste that would make the
+    /// command line longer than [`MAX_COMMAND_LINE`] is refused whole, so that a cut-off
+    /// command is never run.
     fn handle_paste(&mut self, text: &str) {
         if self.mode == Mode::CommandLine {
             let first_line = text.split(['\n', '\r']).next().unwrap_or("");
+            if self.command_line.len().saturating_add(first_line.len()) > MAX_COMMAND_LINE {
+                return;
+            }
             self.command_line.push_str(first_line);
             self.redraw = true;
         }
@@ -400,7 +435,15 @@ impl Editor {
                 }
             }
             _ if key == KeyInput::ctrl('u') => self.command_line.clear(),
-            Key::Char(c) if !key.modifiers().ctrl && !key.modifiers().super_key => {
+            // Alt and Super combinations have no meaning here (M0 has no mappings) and type
+            // nothing, rather than inserting the plain character. A character that would make
+            // the command line too long is not typed either.
+            Key::Char(c)
+                if !key.modifiers().ctrl
+                    && !key.modifiers().alt
+                    && !key.modifiers().super_key
+                    && self.command_line.len().saturating_add(c.len_utf8()) <= MAX_COMMAND_LINE =>
+            {
                 self.command_line.push(c);
             }
             _ => {}
@@ -561,6 +604,17 @@ impl Editor {
                 LoadState::Failed,
                 MessageKind::Error,
                 format!("vied: could not read \"{name}\": it kept changing while being read"),
+            ),
+            LoadFailureKind::TooLarge => (
+                LoadState::Failed,
+                MessageKind::Error,
+                format!("vied: could not read \"{name}\": {}", failure.detail),
+            ),
+            // Nothing was read, so the buffer can be read again later.
+            LoadFailureKind::Busy => (
+                LoadState::NotLoaded,
+                MessageKind::Error,
+                format!("vied: \"{name}\" was not read: {}", failure.detail),
             ),
             LoadFailureKind::Other => (
                 LoadState::Failed,
@@ -784,14 +838,17 @@ impl Geometry<'_> {
         self.text.last_line().get()
     }
 
-    /// Screen rows that `line` occupies.
+    /// Screen rows that `line` occupies, counting at most one more than the window height:
+    /// every caller only compares row counts with the height, and the cap keeps a very long
+    /// line from being laid out in full on every keystroke.
     fn line_rows(&self, line: usize) -> usize {
         if !self.wrap {
             return 1;
         }
-        self.text
-            .line(LineIdx::new(line))
-            .map_or(1, |slice| wrapped_rows(slice, self.tabstop, self.width))
+        let max_rows = self.height.saturating_add(1);
+        self.text.line(LineIdx::new(line)).map_or(1, |slice| {
+            wrapped_rows(slice, self.tabstop, self.width, max_rows)
+        })
     }
 
     /// The last line that fits entirely when `top` is the first line shown (at least `top`).
@@ -856,6 +913,10 @@ impl Geometry<'_> {
     /// The first display column to show so that the cursor is visible when lines do not
     /// wrap. With `sidescroll=0`, as by default, a cursor that leaves the view is put in the
     /// middle of the window, as in Vim.
+    ///
+    /// The whole cell under the cursor must be visible, so that a wide character or a tab is
+    /// never cut by the right edge with the cursor on it. In Normal mode the cursor sits on the
+    /// last column of a tab, so a tab wider than the window keeps that column visible.
     fn left_col_for(&self, cursor: Position, left: DisplayCol) -> DisplayCol {
         if self.wrap {
             return DisplayCol::ZERO;
@@ -863,14 +924,32 @@ impl Geometry<'_> {
         let Some(slice) = self.text.line(cursor.line) else {
             return DisplayCol::ZERO;
         };
-        let col = display_col_of(slice, cursor.col, self.tabstop).get();
+        let width = self.width.max(1);
+        let (start, cell_width, is_tab) = match cell_at(slice, cursor.col, self.tabstop) {
+            Some(cell) => (cell.col.get(), cell.width, cell.content == CellContent::Tab),
+            None => (
+                display_col_of(slice, cursor.col, self.tabstop).get(),
+                1,
+                false,
+            ),
+        };
+        let end = start.saturating_add(cell_width);
+        let cursor_col = if is_tab { end.saturating_sub(1) } else { start };
         let siso = self.sidescrolloff;
         let left = left.get();
-        if col < left + siso || col + 1 + siso > left + self.width {
-            DisplayCol::new(col.saturating_sub(self.width / 2))
-        } else {
-            DisplayCol::new(left)
+        if start >= left.saturating_add(siso) && end.saturating_add(siso) <= left + width {
+            return DisplayCol::new(left);
         }
+        let centered = cursor_col.saturating_sub(width / 2);
+        let left = if cell_width <= width {
+            // Shift just enough that the whole cell fits.
+            centered.max(end.saturating_sub(width)).min(start)
+        } else {
+            centered
+                .min(cursor_col)
+                .max((cursor_col + 1).saturating_sub(width))
+        };
+        DisplayCol::new(left)
     }
 }
 
@@ -1085,6 +1164,36 @@ mod tests {
     }
 
     #[test]
+    fn alt_keys_type_nothing_on_the_command_line() {
+        // Finding M0-1.6: <M-x> inserted a plain `x`.
+        let (mut editor, _) = editor_with("x", 80, 24);
+        let _ = keys(&mut editor, ":q<M-x><A-y><D-z>a");
+        assert_eq!(editor.command_line(), "qa");
+    }
+
+    #[test]
+    fn the_command_line_length_is_bounded() {
+        let (mut editor, _) = editor_with("x", 80, 24);
+        let _ = keys(&mut editor, ":");
+        let paste = |editor: &mut Editor, text: &str| {
+            let _ = editor.handle(Event::Terminal(TerminalEvent::Paste(text.to_string())));
+        };
+        paste(&mut editor, &"a".repeat(MAX_COMMAND_LINE - 1));
+        assert_eq!(editor.command_line().len(), MAX_COMMAND_LINE - 1);
+        // A paste that does not fit is refused whole, not cut.
+        paste(&mut editor, "bc");
+        assert_eq!(editor.command_line().len(), MAX_COMMAND_LINE - 1);
+        // A character that does not fit is not typed.
+        let _ = keys(&mut editor, "界");
+        assert_eq!(editor.command_line().len(), MAX_COMMAND_LINE - 1);
+        let _ = keys(&mut editor, "b");
+        assert_eq!(editor.command_line().len(), MAX_COMMAND_LINE);
+        let _ = keys(&mut editor, "c");
+        assert_eq!(editor.command_line().len(), MAX_COMMAND_LINE);
+        assert!(editor.command_line().ends_with("ab"));
+    }
+
+    #[test]
     fn load_messages_follow_vim() {
         let (editor, _) = editor_with("a\nb", 80, 24);
         assert_eq!(
@@ -1188,6 +1297,156 @@ mod tests {
                 .handle(Event::Terminal(TerminalEvent::FocusGained))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn only_the_shown_file_is_read_at_startup() {
+        // Finding M0-1.2: more files than the file queue holds used to leave buffers waiting
+        // in Loading forever. As in Vim, only the file the window shows is read.
+        let mut editor = Editor::new(EditorConfig::default(), Arc::new(ManualClock::default()));
+        let locations: Vec<Location> = (0..200)
+            .map(|i| Location::local(EnvPath::new(format!("/f{i}")).expect("absolute path")))
+            .collect();
+        let effects = editor.open(locations);
+        let shown = editor.window().buffer();
+        assert!(
+            matches!(effects.as_slice(), [Effect::LoadFile { buffer, .. }] if *buffer == shown),
+            "{effects:?}"
+        );
+        assert_eq!(editor.buffers.len(), 200);
+        for (id, buffer) in &editor.buffers {
+            let expected = if id == shown {
+                LoadState::Loading {
+                    bytes: 0,
+                    total: None,
+                }
+            } else {
+                LoadState::NotLoaded
+            };
+            assert_eq!(buffer.load_state(), expected);
+        }
+        assert!(editor.open(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_busy_file_service_leaves_the_buffer_unread_with_an_error() {
+        let mut editor = Editor::new(EditorConfig::default(), Arc::new(ManualClock::default()));
+        let path = EnvPath::new("/x/f").expect("absolute path");
+        let effects = editor.open(vec![Location::local(path)]);
+        let Some(Effect::LoadFile { buffer, .. }) = effects.first().cloned() else {
+            panic!("load effect");
+        };
+        let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
+            buffer,
+            result: Err(LoadFailure {
+                kind: LoadFailureKind::Busy,
+                detail: "the file service is busy".into(),
+            }),
+        }));
+        assert_eq!(
+            editor.current_buffer().map(Buffer::load_state),
+            Some(LoadState::NotLoaded)
+        );
+        let message = editor.message().expect("an error is shown");
+        assert_eq!(message.kind(), MessageKind::Error);
+        assert_eq!(
+            message.text(),
+            "vied: \"/x/f\" was not read: the file service is busy"
+        );
+        // The buffer can be read again: starting a load asks for it once more.
+        assert!(editor.start_load(buffer).is_some());
+    }
+
+    #[test]
+    fn files_over_the_size_limit_fail_with_a_message() {
+        let mut editor = Editor::new(EditorConfig::default(), Arc::new(ManualClock::default()));
+        let path = EnvPath::new("/x/big").expect("absolute path");
+        let effects = editor.open(vec![Location::local(path)]);
+        let Some(Effect::LoadFile { buffer, .. }) = effects.first().cloned() else {
+            panic!("load effect");
+        };
+        let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
+            buffer,
+            result: Err(LoadFailure {
+                kind: LoadFailureKind::TooLarge,
+                detail: "it is larger than the limit".into(),
+            }),
+        }));
+        assert_eq!(
+            editor.current_buffer().map(Buffer::load_state),
+            Some(LoadState::Failed)
+        );
+        assert_eq!(
+            editor.message().map(Message::text),
+            Some("vied: could not read \"/x/big\": it is larger than the limit")
+        );
+    }
+
+    fn nowrap(editor: &mut Editor) {
+        let _ = editor
+            .options
+            .set_global(OptionId::Wrap, OptionValue::Bool(false));
+    }
+
+    #[test]
+    fn nowrap_scrolls_a_wide_character_under_the_cursor_into_view() {
+        // Finding M0-1.5: the cursor on a wide character cut by the right edge disappeared.
+        let (mut editor, _) = editor_with("a\n         界x", 10, 5);
+        nowrap(&mut editor);
+        let _ = keys(&mut editor, "G");
+        assert_eq!(cursor(&editor), (1, 9));
+        let left = editor.window().left_col().get();
+        // 界 takes display columns 9 and 10; both are inside the window.
+        assert!(left <= 9 && 11 <= left + 10, "left column {left}");
+    }
+
+    #[test]
+    fn nowrap_scrolls_a_tab_under_the_cursor_into_view() {
+        // The cursor sits on the last column of a tab; a tab cut by the right edge hid it.
+        let (mut editor, _) = editor_with("a\n        \t", 10, 5);
+        nowrap(&mut editor);
+        let _ = keys(&mut editor, "G");
+        assert_eq!(cursor(&editor), (1, 8));
+        let left = editor.window().left_col().get();
+        // The tab takes display columns 8 to 15.
+        assert!(left <= 8 && 16 <= left + 10, "left column {left}");
+    }
+
+    #[test]
+    fn nowrap_keeps_the_cursor_column_of_a_tab_wider_than_the_window() {
+        let (mut editor, _) = editor_with("a\nxxxxxxxx\t\nz", 4, 5);
+        nowrap(&mut editor);
+        let _ = editor
+            .options
+            .set_global(OptionId::TabStop, OptionValue::Number(16));
+        editor.window.set_cursor(
+            Position::new(LineIdx::ZERO, ByteCol::ZERO),
+            DisplayCol::new(9),
+        );
+        let _ = keys(&mut editor, "j");
+        assert_eq!(cursor(&editor), (1, 8));
+        let left = editor.window().left_col().get();
+        // The tab takes display columns 8 to 15; the cursor is on column 15.
+        assert!(left <= 15 && 15 < left + 4, "left column {left}");
+    }
+
+    #[test]
+    fn the_cursor_is_never_inside_a_grapheme_cluster() {
+        let (mut editor, _) = editor_with("e\u{301}x\nab", 80, 24);
+        assert!(editor.cursor_is_valid());
+        editor.window.set_cursor(
+            Position::new(LineIdx::ZERO, ByteCol::new(1)),
+            DisplayCol::ZERO,
+        );
+        assert!(
+            !editor.cursor_is_valid(),
+            "byte 1 is inside the cluster e + U+0301"
+        );
+        editor.window.set_cursor(
+            Position::new(LineIdx::ZERO, ByteCol::new(3)),
+            DisplayCol::new(1),
+        );
+        assert!(editor.cursor_is_valid());
     }
 
     #[test]

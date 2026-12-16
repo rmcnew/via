@@ -84,12 +84,12 @@ impl Window {
     }
 
     /// Returns the window-local option values for changing.
-    pub fn options_mut(&mut self) -> &mut LocalOptions {
+    pub(crate) fn options_mut(&mut self) -> &mut LocalOptions {
         &mut self.options
     }
 
     /// Shows another buffer, resetting the cursor and scroll position.
-    pub fn set_buffer(&mut self, buffer: BufferId) {
+    pub(crate) fn set_buffer(&mut self, buffer: BufferId) {
         self.buffer = buffer;
         self.cursor = Position::default();
         self.curswant = DisplayCol::ZERO;
@@ -98,28 +98,28 @@ impl Window {
     }
 
     /// Moves the cursor and records the display column to keep (`curswant`).
-    pub fn set_cursor(&mut self, cursor: Position, curswant: DisplayCol) {
+    pub(crate) fn set_cursor(&mut self, cursor: Position, curswant: DisplayCol) {
         self.cursor = cursor;
         self.curswant = curswant;
     }
 
     /// Moves the cursor without changing `curswant` (vertical motions).
-    pub fn set_cursor_keep_curswant(&mut self, cursor: Position) {
+    pub(crate) fn set_cursor_keep_curswant(&mut self, cursor: Position) {
         self.cursor = cursor;
     }
 
     /// Sets the first buffer line shown.
-    pub fn set_top_line(&mut self, top: LineIdx) {
+    pub(crate) fn set_top_line(&mut self, top: LineIdx) {
         self.top_line = top;
     }
 
     /// Sets the first display column shown.
-    pub fn set_left_col(&mut self, left: DisplayCol) {
+    pub(crate) fn set_left_col(&mut self, left: DisplayCol) {
         self.left_col = left;
     }
 
     /// Changes the size of the text area.
-    pub fn resize(&mut self, width: usize, height: usize) {
+    pub(crate) fn resize(&mut self, width: usize, height: usize) {
         self.width = width.max(1);
         self.height = height.max(1);
     }

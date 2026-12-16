@@ -76,14 +76,30 @@ pub fn line_width(line: RopeSlice<'_>, tabstop: usize) -> usize {
         .map_or(0, |cell| cell.col.get() + cell.width)
 }
 
-/// Returns the number of screen rows `line` takes when wrapped at `width` columns.
+/// Returns the number of screen rows `line` takes when wrapped at `width` columns, counting
+/// at most `max_rows` (at least one).
 ///
 /// The rules match what the UI draws, as in Vim: a wide character that does not fit at the end
 /// of a row moves to the next row, while tabs and visible forms of non-printable characters
-/// are split across rows. An empty line takes one row.
+/// are split across rows. An empty line takes one row. Layout stops once the line is known to
+/// need more than `max_rows` rows, so a very long line costs no more than the rows a window can
+/// show: callers pass one more than the window height.
+///
+/// # Examples
+///
+/// ```
+/// use ropey::Rope;
+/// use vied::core::text::wrapped_rows;
+///
+/// let rope = Rope::from_str("abcdefghij");
+/// assert_eq!(wrapped_rows(rope.slice(..), 8, 4, 100), 3);
+/// assert_eq!(wrapped_rows(rope.slice(..), 8, 4, 2), 2);
+/// ```
 #[must_use]
-pub fn wrapped_rows(line: RopeSlice<'_>, tabstop: usize, width: usize) -> usize {
+pub fn wrapped_rows(line: RopeSlice<'_>, tabstop: usize, width: usize, max_rows: usize) -> usize {
     let width = width.max(1);
+    let max_rows = max_rows.max(1);
+    // `row` counts the rows before the current one, so the line has `row + 1` rows so far.
     let mut row = 0;
     let mut x = 0;
     for cell in LineCells::new(line, tabstop) {
@@ -109,8 +125,30 @@ pub fn wrapped_rows(line: RopeSlice<'_>, tabstop: usize, width: usize) -> usize 
                 }
             }
         }
+        if row >= max_rows {
+            return max_rows;
+        }
     }
     row + 1
+}
+
+/// Returns the display cell that contains byte `col` of `line`, or `None` at or past its end.
+///
+/// # Examples
+///
+/// ```
+/// use ropey::Rope;
+/// use vied::core::text::{ByteCol, CellContent, cell_at};
+///
+/// let rope = Rope::from_str("a\tb");
+/// let cell = cell_at(rope.slice(..), ByteCol::new(1), 4).ok_or("no cell")?;
+/// assert_eq!((cell.col.get(), cell.width, cell.content), (1, 3, CellContent::Tab));
+/// assert!(cell_at(rope.slice(..), ByteCol::new(3), 4).is_none());
+/// # Ok::<(), &str>(())
+/// ```
+#[must_use]
+pub fn cell_at(line: RopeSlice<'_>, col: ByteCol, tabstop: usize) -> Option<DisplayCell<'_>> {
+    LineCells::new(line, tabstop).find(|cell| cell.byte.get() + cell.len > col.get())
 }
 
 /// Returns the display column where the grapheme containing byte `col` starts.
@@ -195,12 +233,36 @@ mod tests {
     #[test]
     fn wrapping_moves_wide_characters_and_splits_tabs() {
         let rope = Rope::from_str("abc界");
-        assert_eq!(wrapped_rows(rope.slice(..), 8, 4), 2); // 界 moves to the second row
+        assert_eq!(wrapped_rows(rope.slice(..), 8, 4, 100), 2); // 界 moves to the second row
         let rope = Rope::from_str("ab\t");
-        assert_eq!(wrapped_rows(rope.slice(..), 8, 4), 2); // the tab splits: 2 + 6 columns
-        assert_eq!(wrapped_rows(Rope::new().slice(..), 8, 4), 1);
+        assert_eq!(wrapped_rows(rope.slice(..), 8, 4, 100), 2); // the tab splits: 2 + 6 columns
+        assert_eq!(wrapped_rows(Rope::new().slice(..), 8, 4, 100), 1);
         let rope = Rope::from_str("abcd");
-        assert_eq!(wrapped_rows(rope.slice(..), 8, 4), 1);
+        assert_eq!(wrapped_rows(rope.slice(..), 8, 4, 100), 1);
+    }
+
+    #[test]
+    fn row_counts_stop_at_the_limit() {
+        // A line far longer than any window: the count stops at the limit (finding M0-1.5).
+        let rope = Rope::from_str(&"x".repeat(1_000_000));
+        assert_eq!(wrapped_rows(rope.slice(..), 8, 80, 25), 25);
+        assert_eq!(wrapped_rows(rope.slice(..), 8, 80, 0), 1);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn capped_row_counts_are_the_full_count_or_the_limit(
+            s in "[a\t界\u{1b}]{0,60}",
+            width in 1usize..12,
+            max_rows in 1usize..12,
+        ) {
+            let rope = Rope::from_str(&s);
+            let full = wrapped_rows(rope.slice(..), 4, width, usize::MAX);
+            proptest::prop_assert_eq!(
+                wrapped_rows(rope.slice(..), 4, width, max_rows),
+                full.min(max_rows)
+            );
+        }
     }
 
     #[test]

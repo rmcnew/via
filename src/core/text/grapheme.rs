@@ -162,6 +162,54 @@ pub fn prev_grapheme_boundary(text: RopeSlice<'_>, offset: usize) -> Option<usiz
     }
 }
 
+/// Returns whether `offset` is a grapheme boundary of `text`. Offsets `0` and the length of
+/// `text` are boundaries; offsets beyond it are not.
+///
+/// # Examples
+///
+/// ```
+/// use ropey::Rope;
+/// use vied::core::text::is_grapheme_boundary;
+///
+/// let rope = Rope::from_str("ae\u{301}");
+/// assert!(is_grapheme_boundary(rope.slice(..), 1));
+/// assert!(!is_grapheme_boundary(rope.slice(..), 2));
+/// assert!(is_grapheme_boundary(rope.slice(..), 4));
+/// ```
+#[must_use]
+pub fn is_grapheme_boundary(text: RopeSlice<'_>, offset: usize) -> bool {
+    let len = text.len_bytes();
+    if offset == 0 || offset == len {
+        return true;
+    }
+    if offset > len {
+        return false;
+    }
+    let Ok((chunk, chunk_start, _, _)) = text.try_chunk_at_byte(offset) else {
+        return false;
+    };
+    // `GraphemeCursor::is_boundary` rejects an offset that splits a character with an error,
+    // rather than answering `false`, so check the character boundary first.
+    if !chunk.is_char_boundary(offset - chunk_start) {
+        return false;
+    }
+    let mut cursor = GraphemeCursor::new(offset, len, true);
+    loop {
+        match cursor.is_boundary(chunk, chunk_start) {
+            Ok(answer) => return answer,
+            Err(GraphemeIncomplete::PreContext(at)) => {
+                let Ok((context, context_start, _, _)) =
+                    text.try_chunk_at_byte(at.saturating_sub(1))
+                else {
+                    return false;
+                };
+                cursor.provide_context(context, context_start);
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +269,26 @@ mod tests {
             }
             backward.reverse();
             prop_assert_eq!(backward, boundaries);
+        }
+
+        #[test]
+        fn boundary_test_agrees_with_segmentation(
+            s in "(\\PC|\r\n|\u{301}|\u{200d}|👍🏽|🇫🇷|界){0,100}"
+        ) {
+            let boundaries: Vec<usize> = s
+                .grapheme_indices(true)
+                .map(|(o, _)| o)
+                .chain(std::iter::once(s.len()))
+                .collect();
+            for rope in [Rope::from_str(&s), chunked_rope(&s)] {
+                for offset in 0..=s.len() + 1 {
+                    prop_assert_eq!(
+                        is_grapheme_boundary(rope.slice(..), offset),
+                        boundaries.contains(&offset),
+                        "offset {}", offset
+                    );
+                }
+            }
         }
     }
 }

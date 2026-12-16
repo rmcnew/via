@@ -2250,6 +2250,7 @@ dependencies = [
  "proptest",
  "ratatui",
  "ropey",
+ "rustix",
  "serde",
  "slotmap",
  "tempfile",

@@ -1,8 +1,9 @@
 //! Effect dispatch (design §4.7, D35).
 //!
 //! The event loop never waits for a service. Requests go out with `try_send` on bounded
-//! channels; when a queue is full the request fails at once with a "busy" message for the core
-//! instead of blocking. Latest-wins work (syntax, search previews, picker queries, arriving with
+//! channels; when a queue is full the request fails at once instead of blocking, and the core
+//! is told so: a file that could not be queued for reading gets a [`LoadFailureKind::Busy`]
+//! result, so its buffer never waits for a read that will not happen. Latest-wins work (syntax, search previews, picker queries, arriving with
 //! M2 and M3) goes through a [`LatestSlot`], where a newer request replaces an older one.
 
 use std::collections::HashMap;
@@ -12,7 +13,9 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::time::DelayQueue;
 use tokio_util::time::delay_queue::Key;
 
-use crate::core::event::{Effect, Event, ExitStatus, ServiceMessage, ServiceName, TimerId};
+use crate::core::event::{
+    Effect, Event, ExitStatus, LoadFailure, LoadFailureKind, ServiceMessage, TimerId,
+};
 use crate::files::FileRequest;
 
 /// A one-slot channel where each new value replaces the previous one: a worker always sees the
@@ -67,16 +70,28 @@ impl Dispatcher {
     }
 
     /// Carries out one effect without waiting. Events the core must see in reply (such as a
-    /// "busy" message) are appended to `feedback`. Returns the exit status for
+    /// failed request) are appended to `feedback`. Returns the exit status for
     /// [`Effect::Exit`].
     pub fn dispatch(&mut self, effect: Effect, feedback: &mut Vec<Event>) -> Option<ExitStatus> {
         match effect {
             Effect::LoadFile { buffer, location } => {
                 let request = FileRequest::Load { buffer, location };
                 if let Err(error) = self.files.try_send(request) {
-                    tracing::warn!(%error, "file service queue full or closed");
-                    feedback.push(Event::Service(ServiceMessage::Busy {
-                        service: ServiceName::Files,
+                    tracing::warn!(%error, "could not queue a file to read");
+                    let (kind, detail) = match error {
+                        mpsc::error::TrySendError::Full(_) => {
+                            (LoadFailureKind::Busy, "the file service is busy")
+                        }
+                        mpsc::error::TrySendError::Closed(_) => {
+                            (LoadFailureKind::Other, "the file service has stopped")
+                        }
+                    };
+                    feedback.push(Event::Service(ServiceMessage::FileLoaded {
+                        buffer,
+                        result: Err(LoadFailure {
+                            kind,
+                            detail: detail.to_string(),
+                        }),
                     }));
                 }
                 None
@@ -128,19 +143,44 @@ mod tests {
         }
     }
 
+    fn failure(feedback: &[Event]) -> Option<(BufferId, LoadFailureKind)> {
+        match feedback {
+            [
+                Event::Service(ServiceMessage::FileLoaded {
+                    buffer,
+                    result: Err(failure),
+                }),
+            ] => Some((*buffer, failure.kind)),
+            _ => None,
+        }
+    }
+
     #[tokio::test]
-    async fn a_full_queue_produces_a_busy_message_instead_of_blocking() {
+    async fn a_full_queue_fails_the_load_instead_of_blocking() {
         let (tx, _rx) = mpsc::channel(1);
         let mut dispatcher = Dispatcher::new(tx);
         let mut feedback = Vec::new();
         assert_eq!(dispatcher.dispatch(load_effect(), &mut feedback), None);
         assert!(feedback.is_empty());
         assert_eq!(dispatcher.dispatch(load_effect(), &mut feedback), None);
+        // The buffer is told its file will not be read, so it never waits in Loading
+        // (finding M0-1.2).
         assert_eq!(
-            feedback,
-            [Event::Service(ServiceMessage::Busy {
-                service: ServiceName::Files
-            })]
+            failure(&feedback),
+            Some((BufferId::default(), LoadFailureKind::Busy))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_file_service_fails_the_load() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let mut dispatcher = Dispatcher::new(tx);
+        let mut feedback = Vec::new();
+        assert_eq!(dispatcher.dispatch(load_effect(), &mut feedback), None);
+        assert_eq!(
+            failure(&feedback),
+            Some((BufferId::default(), LoadFailureKind::Other))
         );
     }
 

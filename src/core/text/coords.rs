@@ -130,15 +130,30 @@ impl Position {
 }
 
 impl fmt::Display for Position {
-    /// Shows the position one-based, as `line:column`.
+    /// Shows the position one-based, as `line:column`. The largest index saturates.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.line.0 + 1, self.col.0 + 1)
+        write!(
+            f,
+            "{}:{}",
+            self.line.0.saturating_add(1),
+            self.col.0.saturating_add(1)
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displaying_the_largest_position_does_not_overflow() {
+        let pos = Position::new(LineIdx::new(usize::MAX), ByteCol::new(usize::MAX));
+        assert_eq!(pos.to_string(), format!("{}:{}", usize::MAX, usize::MAX));
+        assert_eq!(
+            Position::new(LineIdx::ZERO, ByteCol::ZERO).to_string(),
+            "1:1"
+        );
+    }
 
     #[test]
     fn arithmetic_is_checked_and_saturating() {

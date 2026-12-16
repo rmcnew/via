@@ -49,6 +49,7 @@ struct State {
     chunk_size: Option<usize>,
     reads: BTreeMap<Vec<u8>, usize>,
     change_on_read: BTreeMap<Vec<u8>, usize>,
+    grow_on_read: BTreeMap<Vec<u8>, Bytes>,
     failures: Vec<(EnvOp, EnvErrorKind)>,
     processes: Vec<ScriptedProcess>,
 }
@@ -135,6 +136,14 @@ impl MemoryEnv {
             .insert(path.as_bytes().to_vec(), times);
     }
 
+    /// Makes the next read of `path` find `extra` appended to the file, as if a writer added
+    /// it after the file was measured.
+    pub fn grow_on_read(&self, path: &EnvPath, extra: impl Into<Bytes>) {
+        self.lock()
+            .grow_on_read
+            .insert(path.as_bytes().to_vec(), extra.into());
+    }
+
     /// Makes the next operation of kind `op` fail with `kind`.
     pub fn fail_next(&self, op: EnvOp, kind: EnvErrorKind) {
         self.lock().failures.push((op, kind));
@@ -169,7 +178,7 @@ impl Environment for MemoryEnv {
             self.injected(EnvOp::Read, Some(path))?;
             let mut state = self.lock();
             let key = path.as_bytes().to_vec();
-            let data = match state.nodes.get(&key) {
+            let mut data = match state.nodes.get(&key) {
                 Some(Node::File { data, .. }) => data.clone(),
                 Some(Node::Dir) => {
                     return Err(EnvError::io(
@@ -193,6 +202,20 @@ impl Environment for MemoryEnv {
                     changed.push(b'!');
                     *data = Bytes::from(changed);
                     *modified = tick;
+                }
+            }
+            if let Some(extra) = state.grow_on_read.remove(&key) {
+                state.tick += 1;
+                let tick = state.tick;
+                if let Some(Node::File {
+                    data: stored,
+                    modified,
+                    ..
+                }) = state.nodes.get_mut(&key)
+                {
+                    *stored = Bytes::from([stored.as_ref(), extra.as_ref()].concat());
+                    *modified = tick;
+                    data = stored.clone();
                 }
             }
             let size = state.chunk_size.unwrap_or(data.len().max(1));

@@ -4,11 +4,17 @@
 //! startup; writes happen on a background thread (`tracing-appender`'s non-blocking writer), so
 //! logging never blocks the event loop. Initializing the subscriber also forwards records from
 //! dependencies that use the `log` crate. A small layer keeps the latest lines in memory for
-//! crash reports. Logs never contain file contents at levels below `trace`.
+//! crash reports, each cut to [`MAX_RECENT_LINE`] bytes. Logs never contain file contents at
+//! levels below `trace`.
+//!
+//! Log records quote file names, messages, and other text from outside vied, and users print
+//! log files to their terminals, so control characters are written in visible form, as on
+//! screen; only line breaks are kept.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -22,9 +28,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{Registry, fmt};
 
 use crate::config::LogLevel;
+use crate::core::text::make_visible;
+use crate::ui::sanitize_lines;
 
 /// How many recent log lines crash reports include.
 const RECENT_LINES: usize = 200;
+/// The longest recent log line kept for crash reports, in bytes; longer lines are cut.
+pub const MAX_RECENT_LINE: usize = 1024;
 /// A log file larger than this is rotated at startup.
 const ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 /// How many rotated log files are kept.
@@ -99,7 +109,13 @@ pub struct RecentLines {
 }
 
 impl RecentLines {
-    fn push(&self, line: String) {
+    /// Keeps `line`, cut to [`MAX_RECENT_LINE`] bytes, with control characters (line breaks
+    /// included) in visible form.
+    fn push(&self, line: &str) {
+        let line = match line.get(..line.floor_char_boundary(MAX_RECENT_LINE)) {
+            Some(head) if head.len() < line.len() => format!("{} [cut]", make_visible(head)),
+            _ => make_visible(line).into_owned(),
+        };
         let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         if lines.len() == RECENT_LINES {
             lines.pop_front();
@@ -151,8 +167,29 @@ impl<S: Subscriber> Layer<S> for RecentLinesLayer {
         let mut visitor = LineVisitor::default();
         event.record(&mut visitor);
         let meta = event.metadata();
-        self.recent
-            .push(format!("{} {}: {}", meta.level(), meta.target(), visitor.0));
+        self.recent.push(&format!(
+            "{} {}: {}",
+            meta.level(),
+            meta.target(),
+            visitor.0
+        ));
+    }
+}
+
+/// Writes what the log formatter produces with control characters in visible form, keeping
+/// line breaks. The formatter writes each record whole, in one call.
+#[derive(Debug, Clone)]
+struct SanitizingWriter<W>(W);
+
+impl<W: io::Write> io::Write for SanitizingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        self.0.write_all(sanitize_lines(&text).as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -179,25 +216,18 @@ impl Logging {
     }
 }
 
-/// Opens a file for appending with mode 0600 (new files only; an existing file keeps its
-/// mode, so it is also set explicitly).
+/// Opens the log file as [`super::paths::open_private_file`] does, on a blocking thread.
 async fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::PermissionsExt;
-    let file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-        .await?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .await?;
-    Ok(file.into_std().await)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || super::paths::open_private_file(&path))
+        .await
+        .unwrap_or_else(|join| Err(std::io::Error::other(join.to_string())))
 }
 
 /// Rotates `vied.log` to `vied.log.1` (and so on) if it has grown too large.
 async fn rotate(dir: &Path) {
     let current = dir.join("vied.log");
-    let Ok(meta) = tokio::fs::metadata(&current).await else {
+    let Ok(meta) = tokio::fs::symlink_metadata(&current).await else {
         return;
     };
     if meta.len() < ROTATE_BYTES {
@@ -227,7 +257,11 @@ pub async fn init(dir: &Path, level: LogLevel) -> Result<Logging, LoggingError> 
     let recent = RecentLines::default();
     tracing_subscriber::registry()
         .with(filter_layer)
-        .with(fmt::layer().with_writer(writer).with_ansi(false))
+        .with(
+            fmt::layer()
+                .with_writer(move || SanitizingWriter(writer.clone()))
+                .with_ansi(false),
+        )
         .with(RecentLinesLayer {
             recent: recent.clone(),
         })
@@ -260,11 +294,85 @@ mod tests {
     fn recent_lines_keep_the_latest() {
         let recent = RecentLines::default();
         for i in 0..(RECENT_LINES + 5) {
-            recent.push(i.to_string());
+            recent.push(&i.to_string());
         }
         let lines = recent.try_snapshot().unwrap_or_default();
         assert_eq!(lines.len(), RECENT_LINES);
         assert_eq!(lines.first().map(String::as_str), Some("5"));
+    }
+
+    #[test]
+    fn recent_lines_are_cut_and_sanitized() {
+        // Finding M0-3.3: lines were kept whole and raw.
+        let recent = RecentLines::default();
+        recent.push(&"é".repeat(MAX_RECENT_LINE));
+        recent.push("file \u{1b}]0;x\u{7}\nname");
+        let lines = recent.try_snapshot().unwrap_or_default();
+        let cut = lines.first().map(String::as_str).unwrap_or_default();
+        assert!(cut.ends_with(" [cut]"), "{cut}");
+        assert!(cut.len() <= MAX_RECENT_LINE + " [cut]".len());
+        assert_eq!(
+            lines.get(1).map(String::as_str),
+            Some("file ^[]0;x^G^Jname")
+        );
+    }
+
+    #[test]
+    fn the_log_writer_shows_control_characters_and_keeps_line_breaks() -> io::Result<()> {
+        use std::io::Write;
+        let mut writer = SanitizingWriter(Vec::new());
+        let record = "WARN vied: could not read \"\u{1b}[2J\u{9b}\u{202e}x\"\tnow\n";
+        writer.write_all(record.as_bytes())?;
+        let written = String::from_utf8_lossy(&writer.0).into_owned();
+        assert_eq!(
+            written,
+            "WARN vied: could not read \"^[[2J<9b><202e>x\" now\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn records_reach_the_log_sanitized() {
+        use std::sync::Arc;
+        // The formatter writes through the sanitizing writer, as `init` sets it up.
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&sink);
+        let make = move || SanitizingWriter(SharedBuf(Arc::clone(&shared)));
+        let subscriber =
+            tracing_subscriber::registry().with(fmt::layer().with_writer(make).with_ansi(false));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                path = "\u{1b}]0;pwned\u{7}",
+                "opened \u{9b}31m \u{202e}txt.exe"
+            );
+        });
+        let text = String::from_utf8_lossy(&sink.lock().unwrap_or_else(PoisonError::into_inner))
+            .into_owned();
+        let bad: Vec<char> = text
+            .chars()
+            .filter(|c| c.is_control() && *c != '\n')
+            .collect();
+        assert!(bad.is_empty(), "{bad:?} in {text:?}");
+        // The formatter escapes control characters itself, but not bidirectional controls.
+        assert!(text.contains("<202e>txt.exe"), "{text}");
+        assert!(!text.contains('\u{202e}'), "{text}");
+    }
+
+    #[derive(Clone)]
+    struct SharedBuf(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[tokio::test]

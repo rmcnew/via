@@ -23,6 +23,7 @@
 //! | `futures` | Boxed futures and streams for the `Environment` trait |
 //! | `ratatui` | Terminal UI |
 //! | `ropey` | The rope that stores buffer text |
+//! | `rustix` | `access(2)`, to tell whether the user may write a file (Vim's `readonly`) |
 //! | `serde`, `toml` | Configuration files |
 //! | `slotmap` | Generational ids for buffers |
 //! | `thiserror` | Error types |

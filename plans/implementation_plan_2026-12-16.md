@@ -221,6 +221,7 @@ Asking for each batch before its milestone starts keeps phases from stalling.
 | B5 | M5.0 | `lsp-types`, `async-lsp` | |
 | B6 | M6.1 | `imara-diff` | |
 | B7 | M7.3 | `zeroize` | Clears typed passwords and passphrases from memory (G23). |
+| — | M0 review | `rustix` (features `std`, `fs`) | Approved 2026-12-16 for `access(2)` (read-only detection). It was already in the tree through crossterm, at the same version. It also wraps `openat` with `O_NOFOLLOW` and `flock`, so B2 should check which of `nix`'s uses remain. |
 
 `openssh` and `openssh-sftp-client` (M7) and `agent-client-protocol` (M8) are core-stack crates.
 
@@ -307,6 +308,17 @@ change it:
   at startup are not replaced at once by the file's load message.
 - The pseudo-terminal harness rebuilds the screen from the output stream (ratatui writes only
   changed cells), and tests check what is on screen.
+- After the M0 code review: `ropey` is built without its default features, so LF is the only
+  line break; only the file the window shows is read at startup, as in Vim, and a request the
+  file queue cannot take fails that buffer's load with a "busy" error instead of leaving it in
+  Loading; files over `[files] max_file_size_mib` (default 1024 MiB) are refused; only regular
+  files are opened; `..` after a symbolic link is kept, as Vim's `simplify()` does; the event
+  loop holds at most 1024 queued events and the command line at most 64 KiB; duplicate option
+  names in `[editor]` are reported; fail-safe branches log violations through
+  `core::violation`; the state directories are private and refuse symbolic links; and logs,
+  crash reports, and standard error are sanitized (design §5.6, §19). A file is read-only by
+  Vim's rule: it has no write permission bits, or `access(2)` (through `rustix`) denies the
+  user write access.
 
 | Phase | Title | Size | Requires |
 |-------|-------|------|----------|
@@ -2083,3 +2095,4 @@ design document (or in `AGENTS.md`, where noted).
 | 2026-12-16 | Revised after the plan review. Added A10 (contract cost, verified against `contracts` 0.6.11), A11 (no second read when decoding falls back), A12 (no automatic `git` in untrusted projects, verified with git 2.53), and A13 (live grep without a shell). Added G19–G29 (search-cache limits, path confinement, project configuration limits, container links, askpass hardening, name validation, terminal title, skip-list gaps, unencodable characters, stream limits, LSP resource operations) and revised G5, G8, G9, G11, G12, and G13. Strengthened panic-hook ordering, save-failure handling, journal-failure reporting, recovery ownership, state-file locking, the test-fake convention, release-resilient contract boundaries (§3.1), and the layering test. Fixed the prerequisites of M0.9 and M1.11. |
 | 2026-12-16 | Decided G9 (design D34: `contracts` is declared with `override_debug`, so no release build panics on a contract violation; `override_log` and the `log` dependency, with its approval batch, dropped) and G19 (design D41: a 64 MiB look-ahead for matches that span lines, a search cache kept current in place, and linear `:g` with `:s`; spike S10 added). A10 reduced to costly `old()` expressions and recorded in AGENTS §7.3. |
 | 2026-12-16 | M0 implemented. Recorded the M0 decisions as taken, dropped `etcetera` from B1, simplified the release-mode smoke test (no `test-util`), and added implementation notes to M0. |
+| 2026-12-16 | Fixed the M0 code review findings and recorded the resulting behavior in the M0 notes. Approved `rustix` for read-only detection (§3.3). |

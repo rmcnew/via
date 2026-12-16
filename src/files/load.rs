@@ -14,6 +14,12 @@ const DECODE_QUEUE: usize = 8;
 /// Progress is reported each time this many more bytes have been read.
 const PROGRESS_STEP: u64 = 1024 * 1024;
 
+/// One mebibyte, the unit of `[files] max_file_size_mib`.
+pub const MIB: u64 = 1024 * 1024;
+
+/// The largest file vied reads unless configured otherwise: 1024 MiB.
+pub const DEFAULT_MAX_FILE_SIZE: u64 = 1024 * MIB;
+
 /// Why a file could not be loaded.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -41,6 +47,14 @@ pub enum LoadError {
         /// The file.
         path: EnvPath,
     },
+    /// The file is larger than the limit.
+    #[error("\"{path}\" is larger than the {} MiB limit", .limit / MIB)]
+    TooLarge {
+        /// The file.
+        path: EnvPath,
+        /// The limit in bytes.
+        limit: u64,
+    },
     /// The environment failed.
     #[error(transparent)]
     Env(#[from] EnvError),
@@ -56,6 +70,15 @@ impl LoadError {
     /// Converts the error into the form the core shows.
     #[must_use]
     pub fn to_failure(&self) -> LoadFailure {
+        if let LoadError::TooLarge { limit, .. } = self {
+            return LoadFailure {
+                kind: LoadFailureKind::TooLarge,
+                detail: format!(
+                    "it is larger than the {} MiB limit (`max_file_size_mib` in [files])",
+                    limit / MIB
+                ),
+            };
+        }
         let kind = match self {
             LoadError::NotFound { .. } => LoadFailureKind::NotFound,
             LoadError::IsDirectory { .. } => LoadFailureKind::IsDirectory,
@@ -76,26 +99,32 @@ impl LoadError {
     }
 }
 
-/// Reads and decodes a file.
+/// Reads and decodes a file of at most `max_size` bytes.
 ///
 /// The file's metadata is taken before and after the read. If it changed meanwhile, the file
 /// is read once more; if it changed again, loading fails. Decoding runs on a blocking thread fed
 /// through a bounded channel, so it never occupies the async executor. `progress` is called
 /// with the bytes read so far and the file size.
 ///
+/// A file larger than `max_size` is refused before it is read, and the read stops as soon as
+/// a file that grows passes the limit, so that a huge file cannot exhaust memory.
+///
 /// # Errors
 ///
-/// Returns [`LoadError`] if the file is missing, not a regular file, unreadable, kept changing,
-/// or the load was cancelled.
+/// Returns [`LoadError`] if the file is missing, not a regular file, larger than `max_size`,
+/// unreadable, kept changing, or the load was cancelled.
 pub async fn load(
     env: &EnvHandle,
     path: &EnvPath,
+    max_size: u64,
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<LoadedFile, LoadError> {
+    let limit = Limit { path, max_size };
     for _attempt in 0..2 {
         let before = stat_regular(env, path).await?;
-        let (decoded, bytes) = read_once(env, path, before.size, progress, cancel).await?;
+        limit.check(before.size)?;
+        let (decoded, bytes) = read_once(env, limit, before.size, progress, cancel).await?;
         let after = stat_regular(env, path).await?;
         if after.size == before.size && after.modified == before.modified {
             let mut metadata = decoded.metadata;
@@ -126,14 +155,34 @@ async fn stat_regular(env: &EnvHandle, path: &EnvPath) -> Result<FileStat, LoadE
     }
 }
 
+/// The size limit of one load.
+#[derive(Debug, Clone, Copy)]
+struct Limit<'a> {
+    path: &'a EnvPath,
+    max_size: u64,
+}
+
+impl Limit<'_> {
+    fn check(self, size: u64) -> Result<(), LoadError> {
+        if size > self.max_size {
+            Err(LoadError::TooLarge {
+                path: self.path.clone(),
+                limit: self.max_size,
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
 async fn read_once(
     env: &EnvHandle,
-    path: &EnvPath,
+    limit: Limit<'_>,
     size: u64,
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<(Decoded, u64), LoadError> {
-    let mut stream = env.read_stream(path).await?;
+    let mut stream = env.read_stream(limit.path).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(DECODE_QUEUE);
     let decoder = tokio::task::spawn_blocking(move || {
         let mut decoder = Decoder::new();
@@ -153,7 +202,9 @@ async fn read_once(
         };
         let Some(chunk) = chunk else { break };
         let chunk = chunk?;
-        bytes += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        bytes = bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        // The file may have grown since it was measured.
+        limit.check(bytes)?;
         if bytes >= next_report {
             progress(bytes, Some(size));
             next_report = bytes.saturating_add(PROGRESS_STEP);
@@ -184,13 +235,65 @@ mod tests {
 
     fn no_progress(_: u64, _: Option<u64>) {}
 
+    const NO_LIMIT: u64 = u64::MAX;
+
+    #[tokio::test]
+    async fn files_over_the_limit_are_refused_before_reading() {
+        // Finding M0-1.3: a huge file could exhaust memory.
+        let (mem, env, path) = setup(&[b'a'; 4096]);
+        let result = load(&env, &path, 4095, &no_progress, &CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(LoadError::TooLarge { limit: 4095, .. })),
+            "{result:?}"
+        );
+        assert_eq!(mem.read_count(&path), 0, "nothing is read");
+        let failure = result.err().map(|e| e.to_failure());
+        assert_eq!(failure.map(|f| f.kind), Some(LoadFailureKind::TooLarge));
+
+        let file = load(&env, &path, 4096, &no_progress, &CancellationToken::new()).await;
+        assert!(file.is_ok(), "a file of exactly the limit is read");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_grows_past_the_limit_stops_the_read() {
+        let (mem, env, path) = setup(b"small");
+        mem.set_chunk_size(4);
+        // The file is measured at 5 bytes, then grows while it is read.
+        mem.grow_on_read(&path, vec![b'x'; 100]);
+        let result = load(&env, &path, 50, &no_progress, &CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(LoadError::TooLarge { limit: 50, .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn the_too_large_message_names_the_limit_and_the_setting() {
+        let error = LoadError::TooLarge {
+            path: EnvPath::new("/big").expect("absolute path"),
+            limit: 2 * MIB,
+        };
+        assert_eq!(error.to_string(), "\"/big\" is larger than the 2 MiB limit");
+        assert_eq!(
+            error.to_failure().detail,
+            "it is larger than the 2 MiB limit (`max_file_size_mib` in [files])"
+        );
+    }
+
     #[tokio::test]
     async fn every_fallback_reads_the_file_once() -> Result<(), LoadError> {
         let mut data = "x\r\n".repeat(5000).into_bytes();
         data.extend_from_slice(b"bare\n\xff\n");
         let (mem, env, path) = setup(&data);
         mem.set_chunk_size(1000);
-        let file = load(&env, &path, &no_progress, &CancellationToken::new()).await?;
+        let file = load(
+            &env,
+            &path,
+            NO_LIMIT,
+            &no_progress,
+            &CancellationToken::new(),
+        )
+        .await?;
         assert_eq!(mem.read_count(&path), 1);
         assert_eq!(file.metadata.encoding, Encoding::Latin1);
         assert_eq!(file.metadata.line_ending, LineEnding::Unix);
@@ -202,12 +305,26 @@ mod tests {
     async fn a_file_that_changes_during_the_read_is_read_again_once() -> Result<(), LoadError> {
         let (mem, env, path) = setup(b"hello\n");
         mem.change_on_read(&path, 1);
-        let file = load(&env, &path, &no_progress, &CancellationToken::new()).await?;
+        let file = load(
+            &env,
+            &path,
+            NO_LIMIT,
+            &no_progress,
+            &CancellationToken::new(),
+        )
+        .await?;
         assert_eq!(mem.read_count(&path), 2);
         assert_eq!(file.text.contents(), "hello\n!");
 
         mem.change_on_read(&path, 2);
-        let result = load(&env, &path, &no_progress, &CancellationToken::new()).await;
+        let result = load(
+            &env,
+            &path,
+            NO_LIMIT,
+            &no_progress,
+            &CancellationToken::new(),
+        )
+        .await;
         assert!(matches!(result, Err(LoadError::KeptChanging { .. })));
         Ok(())
     }
@@ -216,12 +333,26 @@ mod tests {
     async fn missing_files_and_directories_are_reported() {
         let (mem, env, _) = setup(b"");
         let missing = EnvPath::new("/nope").expect("absolute path");
-        let err = load(&env, &missing, &no_progress, &CancellationToken::new()).await;
+        let err = load(
+            &env,
+            &missing,
+            NO_LIMIT,
+            &no_progress,
+            &CancellationToken::new(),
+        )
+        .await;
         assert!(matches!(err, Err(LoadError::NotFound { .. })));
         let dir = EnvPath::new("/d/f").expect("absolute path");
         mem.add_file(&dir, b"x".to_vec());
         let parent = EnvPath::new("/d").expect("absolute path");
-        let err = load(&env, &parent, &no_progress, &CancellationToken::new()).await;
+        let err = load(
+            &env,
+            &parent,
+            NO_LIMIT,
+            &no_progress,
+            &CancellationToken::new(),
+        )
+        .await;
         assert_eq!(
             err.map_err(|e| e.to_failure().kind).err(),
             Some(LoadFailureKind::IsDirectory)
@@ -232,7 +363,14 @@ mod tests {
     async fn read_only_files_are_flagged() -> Result<(), LoadError> {
         let (mem, env, path) = setup(b"x");
         mem.set_mode(&path, 0o444);
-        let file = load(&env, &path, &no_progress, &CancellationToken::new()).await?;
+        let file = load(
+            &env,
+            &path,
+            NO_LIMIT,
+            &no_progress,
+            &CancellationToken::new(),
+        )
+        .await?;
         assert!(file.metadata.read_only);
         Ok(())
     }
@@ -248,7 +386,7 @@ mod tests {
                 r.push((bytes, total));
             }
         };
-        let _ = load(&env, &path, &progress, &CancellationToken::new()).await?;
+        let _ = load(&env, &path, NO_LIMIT, &progress, &CancellationToken::new()).await?;
         let reports = reports.into_inner().unwrap_or_default();
         assert_eq!(reports.len(), 3);
         assert!(
@@ -264,7 +402,7 @@ mod tests {
         let (_, env, path) = setup(b"x");
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let result = load(&env, &path, &no_progress, &cancel).await;
+        let result = load(&env, &path, NO_LIMIT, &no_progress, &cancel).await;
         assert!(matches!(result, Err(LoadError::Cancelled)));
     }
 }

@@ -64,33 +64,47 @@ pub enum AppError {
     Path(#[from] PathError),
 }
 
-/// Removes `.` components and resolves `..` lexically, as Vim does for file names.
-fn normalize(path: &Path) -> PathBuf {
+/// Simplifies an absolute file name as Vim does (`:help simplify()`): removes `.` components,
+/// and removes `dir/..` only where `dir` is a directory that is not a symbolic link. Across a
+/// symbolic link, `..` leads to the parent of the link's target rather than of the link, so
+/// the pair is kept for the system to resolve; removing it would name another file.
+async fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                // The parent of the root is the root.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::Normal(_)) if is_real_directory(&out).await => {
+                    out.pop();
+                }
+                _ => out.push(".."),
+            },
             other => out.push(other),
         }
     }
     out
 }
 
-fn file_locations(files: &[PathBuf]) -> Result<Vec<Location>, AppError> {
+/// Returns `true` if `path` is a directory and not a symbolic link.
+async fn is_real_directory(path: &Path) -> bool {
+    tokio::fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+}
+
+async fn file_locations(files: &[PathBuf]) -> Result<Vec<Location>, AppError> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
     let cwd = std::env::current_dir().map_err(AppError::CurrentDir)?;
-    files
-        .iter()
-        .map(|file| {
-            let absolute = normalize(&cwd.join(file));
-            Ok(Location::local(EnvPath::from_local(&absolute)?))
-        })
-        .collect()
+    let mut locations = Vec::with_capacity(files.len());
+    for file in files {
+        let absolute = normalize(&cwd.join(file)).await;
+        locations.push(Location::local(EnvPath::from_local(&absolute)?));
+    }
+    Ok(locations)
 }
 
 fn spawn_signals(
@@ -147,6 +161,10 @@ async fn stop_task(name: &str, handle: JoinHandle<()>) {
 pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
     let env = ProcessEnv;
     let dirs = paths::resolve(&env).map_err(AppError::from)?;
+    // The state directory holds logs and crash reports, which can quote file names and text.
+    paths::ensure_private_dir(&dirs.state)
+        .await
+        .map_err(AppError::from)?;
     paths::ensure_private_dir(&dirs.log_dir())
         .await
         .map_err(AppError::from)?;
@@ -187,7 +205,7 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
         tracing::warn!("{warning}");
         startup_errors.push(warning);
     }
-    let locations = file_locations(&args.files)?;
+    let locations = file_locations(&args.files).await?;
     let test_hooks = cfg!(feature = "test-util")
         && env
             .var_os("VIED_TEST_HOOKS")
@@ -216,6 +234,7 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
         locations,
         &startup_errors,
         registry,
+        config.max_file_size,
     )
     .await;
     if let Err(error) = ui::terminal::leave() {
@@ -233,6 +252,7 @@ async fn run_editor(
     locations: Vec<Location>,
     startup_errors: &[String],
     registry: EnvRegistry,
+    max_file_size: u64,
 ) -> ExitStatus {
     let cancel = CancellationToken::new();
     let interrupt = Arc::new(AtomicBool::new(false));
@@ -249,6 +269,7 @@ async fn run_editor(
         file_rx,
         service_tx,
         Arc::new(registry),
+        max_file_size,
         cancel.child_token(),
     ));
     let input = ui::terminal::InputTask::spawn(input_tx, Arc::clone(&interrupt));
@@ -273,9 +294,37 @@ async fn run_editor(
 mod tests {
     use super::*;
 
-    #[test]
-    fn file_names_are_normalized_lexically() {
-        assert_eq!(normalize(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
-        assert_eq!(normalize(Path::new("/../x")), PathBuf::from("/x"));
+    #[tokio::test]
+    async fn file_names_are_simplified_like_vim() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::create_dir_all(root.join("a/b"))?;
+        assert_eq!(normalize(&root.join("a/./b/../c")).await, root.join("a/c"));
+        assert_eq!(normalize(Path::new("/../x")).await, PathBuf::from("/x"));
+        // A directory that does not exist keeps its `..`, as in Vim.
+        assert_eq!(
+            normalize(&root.join("missing/../c")).await,
+            root.join("missing/../c")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dot_dot_after_a_symbolic_link_names_the_same_file_as_the_system() -> std::io::Result<()>
+    {
+        // Finding M0-1.4: `link/..` was removed lexically, naming `<root>/f` instead of the file
+        // the system opens, `<root>/target/f`.
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::create_dir_all(root.join("target/sub"))?;
+        std::fs::write(root.join("target/f"), "target's file")?;
+        std::fs::write(root.join("f"), "the wrong file")?;
+        std::os::unix::fs::symlink(root.join("target/sub"), root.join("link"))?;
+
+        let given = root.join("link/../f");
+        let simplified = normalize(&given).await;
+        assert_eq!(simplified, given, "the pair across the link is kept");
+        assert_eq!(std::fs::read_to_string(&simplified)?, "target's file");
+        Ok(())
     }
 }

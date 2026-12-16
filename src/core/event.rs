@@ -55,6 +55,10 @@ pub enum LoadFailureKind {
     IsDirectory,
     /// The file changed while it was being read, twice in a row.
     KeptChanging,
+    /// The file is larger than the configured limit (`[files] max_file_size_mib`).
+    TooLarge,
+    /// The file service's queue was full, so the file was not read.
+    Busy,
     /// Anything else.
     Other,
 }

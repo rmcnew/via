@@ -721,7 +721,9 @@ File I/O runs in the `files` service through the buffer's environment
    direct byte-to-character conversion.
 4. `:e ++enc={name}` reads with any encoding supported by `encoding_rs`.
 
-**Line endings** (D32) follow Vim's model. The rope's only line break is `\n`. With
+**Line endings** (D32) follow Vim's model. The rope's only line break is `\n`: `ropey` is
+built without its default `cr_lines` and `unicode_lines` features, so CR, VT, FF, NEL, U+2028,
+and U+2029 are ordinary characters. With
 `fileformats=unix,dos`, a file in which every line ends with CRLF gets `fileformat=dos`: its
 CRs are removed when reading and restored when writing. Otherwise the buffer uses `unix`, and
 any `\r` characters are ordinary text (shown as `^M`) that patterns match with `\r`. Because
@@ -739,7 +741,22 @@ listed in `AGENTS.md` §2.3 builds on this option in a 1.x release.
 **Large files** are read in the background as a stream of chunks
 ([§10.1](#101-the-environment-abstraction)) into a `RopeBuilder`, with a progress indicator in
 the window. UTF-8 validation runs incrementally across chunks; if invalid UTF-8 appears after
-the start, reading restarts with the ISO-8859-1 fallback.
+the start, reading restarts with the ISO-8859-1 fallback. A file larger than
+`[files] max_file_size_mib` (default 1024 MiB) is refused before it is read, and a file that
+grows past the limit while being read is refused as soon as it does, so that no file can
+exhaust memory.
+
+**Which files are read.** Only regular files are read: a directory, FIFO, socket, or device
+is refused before it is opened (opening a FIFO would wait for a writer), and checked again on
+the open file. As in Vim, of the files named on the command line only the one a window shows
+is read at startup; the others are read when they are first shown. A request the file
+service's queue cannot take fails at once with a "busy" error for that buffer, which stays
+unread rather than waiting for a read that will not happen.
+
+**Read-only files** follow Vim's rule for `readonly`: a file is read-only if it has no write
+permission bits (which also covers root, whom the system lets write any file), or if
+`access(2)` denies the user write access, for example because of ownership, an ACL, or a
+read-only file system.
 
 **Saving** (`AGENTS.md` §11, "Write files safely"):
 
@@ -1866,7 +1883,7 @@ trust the project.
 | `[search]` | Total search-cache memory (`cache_limit`), look-ahead for matches that span lines (`lookahead`) |
 | `[remote]` | Idle disconnect timeout, polling interval |
 | `[container]` | Engine (`podman`, the default, or `docker`), `devcontainer` CLI path |
-| `[files]` | Recovery journal sync interval, large-file limits, binary detection |
+| `[files]` | Maximum file size (`max_file_size_mib`), recovery journal sync interval, binary detection |
 | `[persist]` | Persistence skip list, register persistence |
 | `[log]` | Log level |
 
@@ -1924,15 +1941,23 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
   `tracing-appender`'s non-blocking writer keeps writes off the event loop. The level comes
   from `--log-level`, then the `VIED_LOG` environment variable, then configuration (default
   `warn`).
+- The state directory and its `log` and `crash` directories have mode 0700. vied refuses to
+  use any of them, or the log file, if it is a symbolic link or of the wrong kind, and sets
+  modes through an open handle checked to be the object the path names.
+- Log records, crash reports, and messages written to standard error quote file names and
+  other outside text, and users print them to terminals, so they show control characters in
+  visible form, as the screen does ([§21](#21-security-model)); only line breaks are kept.
 - Contracts panic in debug builds and are compiled out of release builds (D34), so contract
   violations do not reach the log; a boundary that detects a violated precondition in its body
-  logs it ([§5.3](#53-edits-transactions-and-change-sets)).
+  logs it with `core::violation::report`, at error level under the `vied::contract` target
+  ([§5.3](#53-edits-transactions-and-change-sets)).
 - User-facing messages go to the message area and `:messages`, not the log, and vice versa.
 - Logs never contain file contents, credentials, or agent conversation text at default levels;
   traces that include them require the `trace` level.
 - On panic, vied's hook writes final recovery snapshots from the recovery registry
-  ([§5.7](#57-crash-recovery)) and a crash report (backtrace, version, recent log lines) to
-  the state directory; ratatui's hook restores the terminal.
+  ([§5.7](#57-crash-recovery)) and a crash report (backtrace, version, recent log lines, each
+  cut to 1 KiB) to the state directory; ratatui's hook restores the terminal. The report's
+  contents are gathered only after the terminal is reset, because gathering them allocates.
 - `:Lsp log` and `:Agent log` show the captured stderr of language servers and agents.
 
 ---
@@ -2291,6 +2316,9 @@ engine = "docker"          # default: "podman"
 
 [remote]
 idle_disconnect_minutes = 30
+
+[files]
+max_file_size_mib = 4096   # default: 1024
 ```
 
 ## Appendix C: References
@@ -2316,4 +2344,4 @@ idle_disconnect_minutes = 30
 |------|---------|
 | 2026-12-13 | Initial draft. |
 | 2026-12-14 | Revised after design review. Decided: LF-only buffer text with `crlf(false)` searches (D32); `binary` option in 1.0, hex mode in 1.x (D33); agent edits saved to disk and rejectable (D25, [§16.5](#165-reviewing-agent-changes)); edit journal for crash recovery (D26, [§5.7](#57-crash-recovery)); one trust decision per project covering language servers, with config approval tied to its hash (D29, [§17.1](#171-files-and-precedence)); `mouse=nvi`. Added: release-mode contracts and fail-safe boundaries (D34, [§5.3](#53-edits-transactions-and-change-sets)); non-blocking dispatch and interruptible long-running commands ([§4.7](#47-dispatch-and-backpressure), [§4.8](#48-long-running-commands-and-interrupts)); synchronous command searches (D36, [§7.4](#74-search)); recovery registry for the panic hook; terminal handoff that stops the input reader ([§8.5](#85-terminal-features)); streaming environment I/O and container requirements ([§10.1](#101-the-environment-abstraction), [§10.4](#104-devcontainer-environment)); two-stage configuration validation ([§17.3](#173-validation)); persistence skip list (D38, [§18](#18-persistent-state)); OSC 52 output rules ([§6.5](#65-registers-and-clipboard)); character-boundary checks and blockwise edits across wide characters ([§5.3](#53-edits-transactions-and-change-sets), [§6.4](#64-command-catalog)); `log`, `bytes`, and `blake3` dependencies; self-hosting checkpoint ([§25](#25-roadmap)). |
-| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). Decided: Podman as the default container engine, with Docker configurable (D39, [§10.4](#104-devcontainer-environment)); Zellij as the primary terminal multiplexer, with tmux still supported (D40, [§6.5](#65-registers-and-clipboard)). Revised D34: `contracts` is declared with `override_debug`, so contracts panic in debug and test builds and are compiled out of every release build, replacing `override_log`; removed the `log` dependency. Decided D41: a bounded look-ahead for matches that span lines, and a search cache kept current in place with a total memory limit ([§7.4](#74-search), [§7.5](#75-substitute-and-global)). M0 implementation: `EnvId`, `EnvPath`, and `Location` live in `core::location` and the core's clock in `core::clock` ([§4.5](#45-module-map)); base directories are resolved without `etcetera`, which cannot take an injected environment ([§17.1](#171-files-and-precedence)); log files are opened with mode 0600 and rotated by size ([§19](#19-logging-and-diagnostics)). |
+| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). Decided: Podman as the default container engine, with Docker configurable (D39, [§10.4](#104-devcontainer-environment)); Zellij as the primary terminal multiplexer, with tmux still supported (D40, [§6.5](#65-registers-and-clipboard)). Revised D34: `contracts` is declared with `override_debug`, so contracts panic in debug and test builds and are compiled out of every release build, replacing `override_log`; removed the `log` dependency. Decided D41: a bounded look-ahead for matches that span lines, and a search cache kept current in place with a total memory limit ([§7.4](#74-search), [§7.5](#75-substitute-and-global)). M0 implementation: `EnvId`, `EnvPath`, and `Location` live in `core::location` and the core's clock in `core::clock` ([§4.5](#45-module-map)); base directories are resolved without `etcetera`, which cannot take an injected environment ([§17.1](#171-files-and-precedence)); log files are opened with mode 0600 and rotated by size ([§19](#19-logging-and-diagnostics)). M0 review: LF-only `ropey` features, a maximum file size, regular files only, and lazy loading of the files named on the command line ([§5.6](#56-loading-and-saving-files), [§17.2](#172-structure)); private state directories, sanitized logs, crash reports, and standard error, and violation logging ([§19](#19-logging-and-diagnostics)); Vim's read-only rule through `access(2)` ([§5.6](#56-loading-and-saving-files)). |

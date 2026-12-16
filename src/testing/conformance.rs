@@ -118,6 +118,16 @@ pub async fn check_files(
     env.create_dir(&dir)
         .await
         .map_err(|e| fail(check, e.to_string()))?;
+
+    // A directory is refused when opened, not when its first chunk is read (finding M0-3.4).
+    let check = "directories are not read as files";
+    match env.read_stream(&dir).await {
+        Err(e) if e.kind() == EnvErrorKind::IsADirectory => {}
+        Err(e) => return Err(fail(check, format!("wrong error: {e}"))),
+        Ok(_) => return Err(fail(check, "opening a directory for reading succeeded")),
+    }
+
+    let check = "directories are created and listed";
     match env.create_dir(&dir).await {
         Err(e) if e.kind() == EnvErrorKind::AlreadyExists => {}
         other => return Err(fail(check, format!("second create gave {other:?}"))),

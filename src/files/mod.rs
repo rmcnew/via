@@ -7,5 +7,5 @@ mod load;
 mod service;
 
 pub use decode::{Decoded, Decoder};
-pub use load::{LoadError, load};
+pub use load::{DEFAULT_MAX_FILE_SIZE, LoadError, MIB, load};
 pub use service::{FileRequest, run as run_service};

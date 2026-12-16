@@ -14,6 +14,7 @@ use contracts::requires;
 use ropey::{Rope, RopeSlice};
 
 use super::coords::{ByteCol, ByteIdx, CharIdx, LineIdx, Position};
+use crate::core::violation;
 
 /// An error from a text coordinate conversion.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -176,6 +177,13 @@ impl Text {
     #[requires(offset.get() <= self.len_bytes(), "byte offset is within the text")]
     pub fn byte_to_char(&self, offset: ByteIdx) -> Result<CharIdx, TextError> {
         let len = self.len_bytes();
+        if offset.get() > len {
+            violation::report("Text::byte_to_char", "byte offset is within the text");
+            return Err(TextError::ByteOutOfBounds {
+                offset: offset.get(),
+                len,
+            });
+        }
         let index =
             self.rope
                 .try_byte_to_char(offset.get())
@@ -203,6 +211,13 @@ impl Text {
     /// violation).
     #[requires(index.get() <= self.rope.len_chars(), "char index is within the text")]
     pub fn char_to_byte(&self, index: CharIdx) -> Result<ByteIdx, TextError> {
+        if index.get() > self.rope.len_chars() {
+            violation::report("Text::char_to_byte", "char index is within the text");
+            return Err(TextError::CharOutOfBounds {
+                index: index.get(),
+                len: self.rope.len_chars(),
+            });
+        }
         self.rope
             .try_char_to_byte(index.get())
             .map(ByteIdx::new)
@@ -224,6 +239,13 @@ impl Text {
     /// violation).
     #[requires(offset.get() <= self.len_bytes(), "byte offset is within the text")]
     pub fn byte_to_line(&self, offset: ByteIdx) -> Result<LineIdx, TextError> {
+        if offset.get() > self.len_bytes() {
+            violation::report("Text::byte_to_line", "byte offset is within the text");
+            return Err(TextError::ByteOutOfBounds {
+                offset: offset.get(),
+                len: self.len_bytes(),
+            });
+        }
         self.rope
             .try_byte_to_line(offset.get())
             .map(LineIdx::new)
@@ -245,6 +267,7 @@ impl Text {
     #[requires(line.get() < self.len_lines(), "line is within the text")]
     pub fn line_to_byte(&self, line: LineIdx) -> Result<ByteIdx, TextError> {
         if line.get() >= self.len_lines() {
+            violation::report("Text::line_to_byte", "line is within the text");
             return Err(self.line_out_of_bounds(line));
         }
         self.rope
@@ -296,7 +319,8 @@ impl Text {
     ///
     /// # Errors
     ///
-    /// Returns [`TextError::ByteOutOfBounds`] if `offset` is beyond the end of the text.
+    /// Returns [`TextError::ByteOutOfBounds`] if `offset` is beyond the end of the text, and
+    /// [`TextError::NotCharBoundary`] if it splits a character.
     ///
     /// # Panics
     ///
@@ -304,11 +328,23 @@ impl Text {
     /// violation).
     #[requires(offset.get() <= self.len_bytes(), "byte offset is within the text")]
     pub fn byte_to_position(&self, offset: ByteIdx) -> Result<Position, TextError> {
+        if offset.get() > self.len_bytes() {
+            violation::report("Text::byte_to_position", "byte offset is within the text");
+            return Err(TextError::ByteOutOfBounds {
+                offset: offset.get(),
+                len: self.len_bytes(),
+            });
+        }
+        if !self.is_char_boundary(offset) {
+            return Err(TextError::NotCharBoundary {
+                offset: offset.get(),
+            });
+        }
         let line = self.byte_to_line(offset)?;
         let start = self.line_to_byte(line)?;
         Ok(Position::new(
             line,
-            ByteCol::new(offset.get() - start.get()),
+            ByteCol::new(offset.get().saturating_sub(start.get())),
         ))
     }
 
@@ -350,6 +386,31 @@ mod tests {
         assert_eq!(lines, ["ab", "cd", "", "last"]);
     }
 
+    /// LF is the only line break in buffer text (design D32): CR, VT, FF, NEL, and the Unicode
+    /// line and paragraph separators are ordinary characters.
+    #[test]
+    fn only_lf_breaks_lines() {
+        for s in [
+            "stray\rcr",
+            "a\u{b}b",
+            "a\u{c}b",
+            "a\u{85}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            let text = Text::from(s);
+            assert_eq!(text.len_lines(), 1, "{s:?}");
+            assert_eq!(
+                text.line(LineIdx::ZERO).map(|l| l.to_string()).as_deref(),
+                Some(s)
+            );
+        }
+        let text = Text::from("a\rb");
+        let end = Position::new(LineIdx::ZERO, ByteCol::new(2));
+        assert_eq!(text.position_to_byte(end), Ok(ByteIdx::new(2)));
+        assert_eq!(text.byte_to_position(ByteIdx::new(2)), Ok(end));
+    }
+
     #[test]
     fn body_checks_return_errors_for_bad_offsets() {
         let text = Text::from("é");
@@ -379,6 +440,44 @@ mod tests {
             text.byte_to_char(ByteIdx::new(2)),
             Err(TextError::NotCharBoundary { offset: 2 })
         );
+        assert_eq!(
+            text.byte_to_position(ByteIdx::new(2)),
+            Err(TextError::NotCharBoundary { offset: 2 })
+        );
+        assert_eq!(
+            text.byte_to_position(ByteIdx::new(3)),
+            Ok(Position::new(LineIdx::ZERO, ByteCol::new(3)))
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "char index is within the text")]
+    fn out_of_range_char_indices_violate_the_contract() {
+        let _ = Text::from("abc").char_to_byte(CharIdx::new(4));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "byte offset is within the text")]
+    fn out_of_range_offsets_have_no_line() {
+        let _ = Text::from("abc").byte_to_line(ByteIdx::new(4));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "byte offset is within the text")]
+    fn out_of_range_offsets_have_no_position() {
+        let _ = Text::from("abc").byte_to_position(ByteIdx::new(4));
     }
 
     #[test]
@@ -422,7 +521,9 @@ mod tests {
         }
 
         #[test]
-        fn line_starts_follow_line_breaks(s in "[a-c\n]{0,40}") {
+        fn line_starts_follow_line_breaks(
+            s in "[a-c\n\r\u{b}\u{c}\u{85}\u{2028}\u{2029}]{0,40}"
+        ) {
             let text = Text::from(s.as_str());
             prop_assert_eq!(text.len_lines(), s.matches('\n').count() + 1);
             let mut expected = 0;

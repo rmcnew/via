@@ -11,7 +11,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position as ScreenPos, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
-use super::sanitize::{sanitize, sanitize_tail, sanitize_to_width};
+use super::sanitize::{sanitize_tail, sanitize_to_width};
 use crate::core::buffer::LoadState;
 use crate::core::edit::Mode;
 use crate::core::editor::{Editor, MessageKind};
@@ -235,24 +235,36 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                         // A wide character cut by an edge of the window: show its visible part
                         // as markers, as Vim does with 'listchars' precedes and extends.
                         let marker = if start < left { "<" } else { ">" };
-                        for c in start.max(left)..end.min(left + width) {
+                        let (first, last) = (start.max(left), end.min(left + width));
+                        for c in first..last {
                             if let Some(sx) = col(rect, c - left) {
                                 put(buf, sx, y, marker, SPECIAL);
                             }
                         }
+                        // The editor scrolls so that the cursor's cell is whole; should it be
+                        // cut anyway (a window narrower than the character), the cursor stays
+                        // on its first visible column rather than disappearing.
+                        if is_cursor && let Some(sx) = col(rect, first - left) {
+                            view.cursor = Some(ScreenPos::new(sx, y));
+                        }
                     }
                     CellContent::Tab | CellContent::Visible(_) => {
-                        for c in start.max(left)..end.min(left + width) {
+                        let (first, last) = (start.max(left), end.min(left + width));
+                        for c in first..last {
                             if let Some(sx) = col(rect, c - left) {
-                                let index = c - start;
-                                draw_piece(buf, sx, y, &cell, index);
-                                let cursor_here = match cell.content {
-                                    CellContent::Tab => index + 1 == cell.width,
-                                    _ => index == 0,
-                                };
-                                if is_cursor && cursor_here {
-                                    view.cursor = Some(ScreenPos::new(sx, y));
-                                }
+                                draw_piece(buf, sx, y, &cell, c - start);
+                            }
+                        }
+                        if is_cursor && first < last {
+                            // In Normal mode the cursor sits on the last column of a tab and on
+                            // the first column of a visible form, as in Vim; if that column is
+                            // cut off, on the nearest one shown.
+                            let want = match cell.content {
+                                CellContent::Tab => end - 1,
+                                _ => start,
+                            };
+                            if let Some(sx) = col(rect, want.clamp(first, last - 1) - left) {
+                                view.cursor = Some(ScreenPos::new(sx, y));
                             }
                         }
                     }
@@ -377,7 +389,7 @@ fn draw_command_line(buf: &mut Buffer, rect: Rect, editor: &Editor) -> ScreenPos
         put_str(buf, rect.x, rect.y, &shown, style);
     }
     if !pending.is_empty() && showcmd_x > 0 {
-        let shown = sanitize_to_width(&sanitize(pending), usize::from(SHOWCMD_WIDTH - 1));
+        let shown = sanitize_to_width(pending, usize::from(SHOWCMD_WIDTH - 1));
         put_str(buf, rect.x + showcmd_x, rect.y, &shown, Style::default());
     }
     ScreenPos::new(rect.x, rect.y)
@@ -523,6 +535,62 @@ mod tests {
             &[(OptionId::Wrap, OptionValue::Bool(false))],
         );
         insta::assert_snapshot!(screen(&editor));
+    }
+
+    /// Renders the editor and returns the cursor position and the symbol under it, or `None`
+    /// if the cursor is hidden.
+    fn cursor_cell(editor: &Editor) -> Option<(u16, u16, String)> {
+        let (width, height) = editor.screen_size();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        let buffer = terminal
+            .draw(|frame| draw(frame, editor))
+            .expect("draw")
+            .buffer
+            .clone();
+        let backend = terminal.backend();
+        if !backend.cursor_visible() {
+            return None;
+        }
+        let at = backend.cursor_position();
+        let symbol = buffer.cell((at.x, at.y)).map(|c| c.symbol().to_string())?;
+        Some((at.x, at.y, symbol))
+    }
+
+    fn nowrap() -> [(OptionId, OptionValue); 1] {
+        [(OptionId::Wrap, OptionValue::Bool(false))]
+    }
+
+    #[test]
+    fn nowrap_shows_the_cursor_on_a_wide_character_at_the_right_edge() {
+        // Finding M0-1.5. The cursor starts on the first non-blank, 界, which would take
+        // display columns 9 and 10 of a 10-column window.
+        let editor = editor("         界x", "/n.txt", 10, 5, &nowrap());
+        let (_, y, symbol) = cursor_cell(&editor).expect("the cursor is shown");
+        assert_eq!((y, symbol.as_str()), (0, "界"));
+    }
+
+    #[test]
+    fn nowrap_shows_the_cursor_on_a_tab_at_the_right_edge() {
+        // The cursor starts on the tab (the line is blank), which takes display columns 8 to
+        // 15; it sits on the tab's last column.
+        let editor = editor("        \t", "/n.txt", 10, 5, &nowrap());
+        let (x, y, _) = cursor_cell(&editor).expect("the cursor is shown");
+        let left = editor.window().left_col().get();
+        assert_eq!((usize::from(x) + left, y), (15, 0));
+    }
+
+    #[test]
+    fn a_cut_cell_under_the_cursor_still_shows_the_cursor() {
+        // A window narrower than the character cannot show it whole.
+        let wide = editor("界", "/n.txt", 1, 5, &nowrap());
+        assert_eq!(cursor_cell(&wide), Some((0, 0, ">".to_string())));
+        // A tab wider than the window: the cursor goes to the nearest column shown.
+        let options = [
+            (OptionId::Wrap, OptionValue::Bool(false)),
+            (OptionId::TabStop, OptionValue::Number(16)),
+        ];
+        let tab = editor("\t", "/n.txt", 4, 5, &options);
+        assert!(cursor_cell(&tab).is_some());
     }
 
     #[test]

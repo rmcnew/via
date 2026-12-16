@@ -99,7 +99,7 @@ pub struct FileMetadata {
     pub line_ending: LineEnding,
     /// Whether it ended with a line break (`endofline`).
     pub end_of_line: bool,
-    /// Whether the user lacks permission to write it.
+    /// Whether the user may not write it (shown as `[readonly]`).
     pub read_only: bool,
 }
 
@@ -108,6 +108,9 @@ pub struct FileMetadata {
 pub enum LoadState {
     /// The buffer has no file.
     NoFile,
+    /// The file has not been read yet. As in Vim, only the file a window shows is read; the
+    /// others are read when they are first shown.
+    NotLoaded,
     /// The file is being read.
     Loading {
         /// Bytes read so far.
@@ -141,13 +144,7 @@ impl Buffer {
     #[must_use]
     pub fn new(id: BufferId, location: Option<Location>) -> Self {
         let (kind, load) = match location {
-            Some(_) => (
-                BufferKind::File,
-                LoadState::Loading {
-                    bytes: 0,
-                    total: None,
-                },
-            ),
+            Some(_) => (BufferKind::File, LoadState::NotLoaded),
             None => (BufferKind::Scratch, LoadState::NoFile),
         };
         Self {
@@ -221,7 +218,7 @@ impl Buffer {
     }
 
     /// Returns the buffer-local option values for changing.
-    pub fn options_mut(&mut self) -> &mut LocalOptions {
+    pub(crate) fn options_mut(&mut self) -> &mut LocalOptions {
         &mut self.options
     }
 
@@ -234,7 +231,7 @@ impl Buffer {
     }
 
     /// Replaces the text with a file's contents after reading it.
-    pub fn set_loaded(&mut self, text: Text, file: FileMetadata) {
+    pub(crate) fn set_loaded(&mut self, text: Text, file: FileMetadata) {
         self.text = text;
         self.file = file;
         self.load = LoadState::Loaded;
@@ -242,7 +239,7 @@ impl Buffer {
     }
 
     /// Records the progress or outcome of reading the file.
-    pub fn set_load_state(&mut self, load: LoadState) {
+    pub(crate) fn set_load_state(&mut self, load: LoadState) {
         self.load = load;
     }
 }

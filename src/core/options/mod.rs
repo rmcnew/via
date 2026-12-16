@@ -679,7 +679,16 @@ impl OptionStore {
     #[requires(id.def().kind == OptionKind::Bool, "the option is a boolean option")]
     #[must_use]
     pub fn flag(&self, id: OptionId, context: OptionContext<'_>) -> bool {
-        matches!(self.get(id, context), OptionValue::Bool(true))
+        match self.get(id, context) {
+            OptionValue::Bool(value) => value,
+            _ => {
+                crate::core::violation::report(
+                    "OptionStore::flag",
+                    "the option is a boolean option",
+                );
+                false
+            }
+        }
     }
 
     /// Returns the effective value of a number option.
@@ -692,7 +701,13 @@ impl OptionStore {
     pub fn number(&self, id: OptionId, context: OptionContext<'_>) -> i64 {
         match self.get(id, context) {
             OptionValue::Number(n) => n,
-            _ => 0,
+            _ => {
+                crate::core::violation::report(
+                    "OptionStore::number",
+                    "the option is a number option",
+                );
+                0
+            }
         }
     }
 }
@@ -870,5 +885,15 @@ mod tests {
     #[should_panic(expected = "the option is a number option")]
     fn reading_a_flag_as_a_number_violates_the_contract() {
         let _ = OptionStore::default().number(OptionId::Wrap, OptionContext::default());
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "the option is a boolean option")]
+    fn reading_a_number_as_a_flag_violates_the_contract() {
+        let _ = OptionStore::default().flag(OptionId::TabStop, OptionContext::default());
     }
 }

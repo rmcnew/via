@@ -15,3 +15,4 @@ pub mod layout;
 pub mod location;
 pub mod options;
 pub mod text;
+pub mod violation;

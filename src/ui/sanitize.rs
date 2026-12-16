@@ -26,6 +26,32 @@ pub fn sanitize(text: &str) -> Cow<'_, str> {
     make_visible(text)
 }
 
+/// Sanitizes each line of `text` and keeps its line breaks (`\n`), for multi-line text written
+/// outside the editor's screen: error messages on standard error, log files, and crash
+/// reports, which a user may later print to a terminal.
+///
+/// # Examples
+///
+/// ```
+/// use vied::ui::sanitize_lines;
+///
+/// assert_eq!(
+///     sanitize_lines("error: bad value \u{1b}[2J\n\nUsage: vied\r\n"),
+///     "error: bad value ^[[2J\n\nUsage: vied^M\n"
+/// );
+/// ```
+#[must_use]
+pub fn sanitize_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&sanitize(line));
+    }
+    out
+}
+
 /// Sanitizes `text` and cuts it to at most `width` display columns, never splitting a
 /// grapheme cluster.
 #[must_use]
