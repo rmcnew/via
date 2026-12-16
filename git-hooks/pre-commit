@@ -72,6 +72,13 @@ then
     exit 1
 fi
 
+# ensure there is one version of crossterm (AGENTS.md section 8.4)
+if cargo tree --locked --duplicates -e normal | grep -q '^crossterm '
+then
+    echo "Two versions of crossterm are in the dependency tree. Run 'cargo tree --locked --duplicates -e normal' for more information."
+    exit 1
+fi
+
 # ensure code is properly formatted
 if ! cargo fmt -- --check
 then

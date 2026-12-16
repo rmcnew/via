@@ -1,0 +1,116 @@
+//! The terminal session and the terminal input task (design §4.3, §8.5; AGENTS §8.4).
+
+use std::io::{self, stdout};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, EventStream,
+};
+use crossterm::execute;
+use futures::StreamExt;
+use ratatui::DefaultTerminal;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::input::decode_event;
+use crate::core::event::TerminalEvent;
+use crate::core::keymap::KeyInput;
+
+/// Takes over the terminal: raw mode, the alternate screen, bracketed paste, and focus events.
+///
+/// Uses `ratatui::try_init()`, which also installs a panic hook that restores the terminal, so
+/// vied's own panic hook must be installed first (design §4.6).
+///
+/// # Errors
+///
+/// Returns the I/O error if the terminal cannot be set up; the caller should then call
+/// [`leave`] to undo any partial setup.
+pub fn enter() -> io::Result<DefaultTerminal> {
+    let terminal = ratatui::try_init()?;
+    execute!(stdout(), EnableBracketedPaste, EnableFocusChange)?;
+    Ok(terminal)
+}
+
+/// Gives the terminal back: undoes everything [`enter`] did.
+///
+/// Every step is attempted even if an earlier one fails, because after SIGHUP the terminal is
+/// usually gone (`EIO`, `ENOTTY`) and the caller must still finish shutting down.
+///
+/// # Errors
+///
+/// Returns the first error, after attempting every step.
+pub fn leave() -> io::Result<()> {
+    let modes = disable_modes();
+    let restore = ratatui::try_restore();
+    modes.and(restore)
+}
+
+/// Turns off bracketed paste and focus events; also called from the panic hook, because
+/// ratatui's hook only leaves raw mode and the alternate screen.
+///
+/// # Errors
+///
+/// Returns the I/O error if writing to the terminal fails.
+pub fn disable_modes() -> io::Result<()> {
+    execute!(stdout(), DisableBracketedPaste, DisableFocusChange)
+}
+
+/// Reads terminal input and forwards it to the event loop.
+///
+/// It owns crossterm's `EventStream`, so stopping it is what releases the terminal's input
+/// before another program uses the terminal (design §8.5). On `<C-c>` it also sets the shared
+/// interrupt flag at once, so that a long-running command can stop before the loop sees the
+/// key (design §4.8).
+#[derive(Debug)]
+pub struct InputTask {
+    handle: JoinHandle<()>,
+    cancel: CancellationToken,
+}
+
+impl InputTask {
+    /// Starts reading input. The channel closes if the terminal fails or goes away.
+    #[must_use]
+    pub fn spawn(events: mpsc::Sender<TerminalEvent>, interrupt: Arc<AtomicBool>) -> Self {
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let mut stream = EventStream::new();
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = token.cancelled() => break,
+                    next = stream.next() => next,
+                };
+                match next {
+                    Some(Ok(event)) => {
+                        let Some(event) = decode_event(event) else {
+                            continue;
+                        };
+                        if event == TerminalEvent::Key(KeyInput::ctrl('c')) {
+                            interrupt.store(true, Ordering::SeqCst);
+                        }
+                        if events.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "terminal input failed");
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        });
+        Self { handle, cancel }
+    }
+
+    /// Stops reading input and waits for the task to finish.
+    pub async fn stop(self) {
+        self.cancel.cancel();
+        if let Err(error) = self.handle.await {
+            tracing::warn!(%error, "terminal input task ended abnormally");
+        }
+    }
+}

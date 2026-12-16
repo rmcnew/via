@@ -1,6 +1,6 @@
-# Agent Guide for via
+# Agent Guide for vied
 
-This document is the entry point for AI coding agents and automated tools working in the `via`
+This document is the entry point for AI coding agents and automated tools working in the `vied`
 repository. It describes the project, the mandatory rules every change must follow, the
 conventions that keep the codebase consistent, and the verification steps required before a
 task is reported as complete.
@@ -52,7 +52,7 @@ These rules apply to every change. Each one is explained in more detail later in
 |---|------|---------|
 | 1 | **Zero warnings.** Code compiles cleanly; clippy runs with `-D warnings`. | [§6](#6-rust-coding-standards), [§15](#15-verification-commands) |
 | 2 | **No `.unwrap()` / `.expect()` in production code.** Propagate errors with `?`, `match`, `if let`, or combinators (enforced by clippy). | [§6.1](#61-error-handling), [§15](#15-verification-commands) |
-| 3 | **No panics in library code.** Return `Result<T, E>`. Contract violations panic only in debug/test builds; release builds use `contracts`'s `override_log` feature so violations log instead of crashing. | [§6.1](#61-error-handling), [§7](#7-design-by-contract) |
+| 3 | **No panics in library code.** Return `Result<T, E>`. Contract violations panic only in debug and test builds; the `contracts` dependency enables `override_debug`, so every release build compiles contracts out and never panics on a violation. | [§6.1](#61-error-handling), [§7](#7-design-by-contract) |
 | 4 | **Custom errors use `thiserror`.** | [§6.1](#61-error-handling) |
 | 5 | **Borrow before cloning; keep iterators lazy; minimize allocations.** | [§6.2](#62-ownership-borrowing-and-performance) |
 | 6 | **No `unsafe`** unless absolutely necessary, and then only with a `// SAFETY:` comment and explicit user approval. | [§6.3](#63-unsafe-code) |
@@ -69,7 +69,7 @@ These rules apply to every change. Each one is explained in more detail later in
 
 ### 2.1 Purpose
 
-`via` is a modern terminal text editor with `vim` key bindings and grammar, written in async
+`vied` is a modern terminal text editor with `vim` key bindings and grammar, written in async
 Rust. It provides a lean and efficient, mostly `vim`-compatible editing experience, adds
 features `vim` lacks, and changes behavior where the maintainers consider `vim`'s design a
 shortcoming.
@@ -100,10 +100,13 @@ shortcoming.
 
 ### 2.4 Project status
 
-The project is at an early stage: the crate is a single binary (`src/main.rs`) and `contracts`
-is the only dependency. Most of the features above are planned rather than implemented. The
-core technology stack is decided (see [§8.3](#83-core-technology-stack)); those crates are
-added to `Cargo.toml` when the first code that needs them is written.
+The project is at an early stage. Milestone M0 (foundations) of the
+[implementation plan](plans/implementation_plan_2026-12-16.md) is done: the library and a thin
+binary; the core's text, option, key, and editing foundations; the environment abstraction and
+file loading; configuration; the terminal UI; and the event loop. Most of the features above
+are planned rather than implemented. The core technology stack is decided (see
+[§8.3](#83-core-technology-stack)); the remaining crates are added to `Cargo.toml` when the
+first code that needs them is written.
 Consequences for agents:
 
 - Expect to establish patterns, not just follow them. When a change introduces the first
@@ -122,20 +125,26 @@ Consequences for agents:
 | [`rust-instructions.md`](rust-instructions.md) | Mandatory Rust coding conventions. |
 | [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) | Crate manifest and locked dependency graph (edition 2024). `Cargo.lock` is committed. |
 | [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
-| [`src/main.rs`](src/main.rs) | Binary entry point. |
-| [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) | Development container definition. |
+| [`src/`](src/) | The library ([`src/lib.rs`](src/lib.rs), one module per subsystem) and the thin binary ([`src/main.rs`](src/main.rs)). Rendering snapshots live in [`src/ui/snapshots/`](src/ui/snapshots/). |
+| [`tests/`](tests/) | Integration tests: layer rules, environment conformance, release-mode contracts, and end-to-end tests in a pseudo-terminal. |
+| [`.devcontainer/`](.devcontainer/) | Development container: its definition (`devcontainer.json`), image (`Containerfile`), and configuration for Podman inside it (`containers.conf`). |
 | [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
 | [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. The current architecture is in [`initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md). |
+| [`plans/`](plans/) | Implementation plans, named `<topic>_<YYYY-MM-DD>.md`. The current plan is [`implementation_plan_2026-12-16.md`](plans/implementation_plan_2026-12-16.md). |
 | [`SECURITY.md`](SECURITY.md) | Vulnerability reporting policy. |
 | [`CODEOWNERS`](CODEOWNERS) | Required reviewers for all paths. |
 | [`LICENSE`](LICENSE) | GNU Affero General Public License v3.0 (AGPL-3.0). |
 
-As the project grows, it follows the layout recommended by `rust-instructions.md`:
+The layout follows `rust-instructions.md` and design §24.1:
 
-- `src/lib.rs`: the library crate root, holding all editor logic.
-- `src/main.rs`: a thin binary that parses arguments, sets up the terminal and runtime, and
-  calls into the library.
-- `src/<module>.rs` or `src/<module>/mod.rs`: one module per subsystem (see [§8](#8-architecture-principles)).
+- `src/lib.rs`: the library crate root, holding all editor logic; its documentation lists each
+  dependency and its purpose.
+- `src/main.rs`: a thin binary that parses arguments, starts the runtime, and calls
+  `vied::app::run`, which sets up and restores the terminal.
+- `src/<module>/mod.rs`: one module per subsystem (see [§8](#8-architecture-principles)):
+  `core/` (pure editor logic), `ui/`, `env/`, `files/`, `config/`, and `app/`. Modules are
+  created when first needed.
+- `src/testing/`: test fakes and shared test suites (see [§13](#13-testing)).
 - `tests/`: integration tests with descriptive file names.
 - `examples/` and `benches/`: added as needed.
 
@@ -150,6 +159,17 @@ Update the table above whenever a top-level file or directory is added.
 - Development happens inside the devcontainer defined in
   [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) (Ubuntu 26.04 with
   Rust 1.97).
+- The project uses **Podman** as its container engine and **Zellij** as its terminal
+  multiplexer. Build and run the devcontainer with Podman (in VS Code, set
+  `dev.containers.dockerPath` to `podman`).
+- The devcontainer image ([`.devcontainer/Containerfile`](.devcontainer/Containerfile)) also
+  provides the programs that integration tests and manual checks use: Podman, an OpenSSH
+  server, rust-analyzer, clangd, gopls with Go, Node.js with the Dev Containers CLI, and
+  Zellij. Downloaded tools are pinned by version and SHA-256 hash; update both together.
+- The devcontainer runs privileged so that Podman can run containers inside it. Their images
+  and containers live in the `vied-podman-storage` volume. A privileged container is not an
+  isolation boundary: code run inside it (builds, tests, language servers, agents) has about
+  the same access to the host as the user who runs the container engine.
 - The crate uses **Rust edition 2024**.
 - Required cargo tools: `clippy`, `rustfmt`, and `cargo-audit` (all present in the
   devcontainer).
@@ -163,9 +183,9 @@ The repository keeps its git hooks in [`git-hooks/`](git-hooks/). Install them o
 ./git-hooks/setup-hooks.sh
 ```
 
-The `pre-commit` hook rejects non-ASCII file names and runs tests, clippy, rustfmt, rustdoc,
-and `cargo audit`. **Never bypass it** with `git commit --no-verify`. If the hook fails, fix
-the cause.
+The `pre-commit` hook rejects non-ASCII file names, checks for a second copy of `crossterm`,
+and runs tests, doctests, clippy, rustfmt, rustdoc, and `cargo audit`. **Never bypass it**
+with `git commit --no-verify`. If the hook fails, fix the cause.
 
 ---
 
@@ -230,9 +250,8 @@ project-specific detail. It does not replace that document.
 - Do **not** use `panic!`, `unreachable!`, `todo!`, or unchecked indexing (`slice[i]`) in
   paths where the input could be out of range. Prefer `.get(i)` and return an error.
 - Define error types with [`thiserror`](https://docs.rs/thiserror) (version 2). Each module
-  that can fail exposes its own error enum; a crate-level error type aggregates them with
-  `#[from]` conversions. Record the location of the crate-level error type in this guide when
-  it is created.
+  that can fail exposes its own error enum; the crate-level error type, `vied::Error` in
+  [`src/error.rs`](src/error.rs), aggregates them with `#[from]` conversions.
   - Give every variant an `#[error("...")]` message, and keep the underlying cause with
     `#[source]` or `#[from]` so that the error chain is preserved.
   - Make variants carry structured data (paths, line numbers, command names), not
@@ -292,7 +311,7 @@ project-specific detail. It does not replace that document.
 
 ## 7. Design by Contract
 
-`via` uses Design by Contract to define and enforce the agreements between modules. Contracts
+`vied` uses Design by Contract to define and enforce the agreements between modules. Contracts
 are written with the [`contracts`](https://docs.rs/contracts) crate.
 
 ### 7.1 Contracts vs. error handling
@@ -307,12 +326,16 @@ Contracts and `Result` serve different purposes:
 | An expected runtime condition: file not found, permission denied, server unavailable | `Result` |
 
 In debug and test builds, a contract violation panics so programming bugs fail loudly during
-development and CI. In **release builds**, enable the `contracts` crate's `override_log`
-feature so violations emit a `log::error!` entry instead of panicking, ensuring an unexpected
-contract violation never crashes the editor or discards unsaved buffers. Because execution
-continues after logging in release builds, contracts still represent programming bugs only—never
-use them to validate untrusted external input, and always return `Result` for anything that can
-happen at runtime in a correct program.
+development and CI. **Release builds never check contracts**: `Cargo.toml` declares the
+`contracts` dependency with its `override_debug` feature
+(see [§7.3](#73-choosing-the-contract-mode)), so every release build compiles the checks out,
+however it is built (`cargo build --release`, `cargo install`, packaging), and a contract
+violation can never crash the editor or discard unsaved buffers. Because a violated contract
+goes unnoticed in release builds, a function whose body would then panic or corrupt data (for
+example, by indexing out of range) repeats the cheap check in its body, logs the violation, and
+returns an error or clamps. Contracts represent programming bugs only: never use them to
+validate untrusted external input, and always return `Result` for anything that can happen at
+runtime in a correct program.
 
 ### 7.2 Where to apply contracts
 
@@ -340,16 +363,20 @@ happen at runtime in a correct program.
 
 | Attribute | Checked in | Use for |
 |-----------|-----------|---------|
-| `requires` / `ensures` / `invariant` | All builds (panics in debug/test; logs via `override_log` in release builds) | Cheap checks at module boundaries |
-| `debug_requires` / `debug_ensures` / `debug_invariant` | Debug builds (compiled out of release builds) | Checks on hot paths (per keystroke or per frame) or checks costing more than O(1) |
-| `test_requires` / `test_ensures` / `test_invariant` | `cfg(test)` only (unaffected by `override_log`) | Expensive checks, such as comparing against a slow but obviously correct reference implementation |
+| `requires` / `ensures` / `invariant` | Debug and test builds, where a violation panics; compiled out of release builds | Checks at module boundaries, including hot paths, that cost no more than the function they guard |
+| `test_requires` / `test_ensures` / `test_invariant` | `cfg(test)` only | Expensive checks, such as comparing against a slow but obviously correct reference implementation |
 
-Release builds enable `contracts/override_log` (for example,
-`cargo build --release --features contracts/override_log`), which emits `log::error!` instead
-of panicking and requires the `log` crate as a dependency once logging is wired up. Pass
-`--features contracts/override_log` for release builds rather than enabling it via a crate
-feature included in `--all-features`, so `cargo test --all-features` keeps panicking assertions
-active for contract tests.
+`Cargo.toml` declares `contracts` with its `override_debug` feature, which turns every
+non-`test_*` contract into a `debug_assert!`. The `debug_*` attributes therefore behave exactly
+like the plain ones; use the plain forms. Keep `override_debug` in `Cargo.toml` rather than in
+build commands, so that no release build can panic on a contract violation whatever flags it
+uses; adding `override_log` would have no effect, because `override_debug` takes precedence.
+
+The macro evaluates `old(...)` expressions in every build, including release builds, even when
+the contract itself is compiled out. Keep them cheap, or wrap a contract whose `old(...)` is
+costly in `cfg_attr`: `#[cfg_attr(debug_assertions, ensures(...))]`, or
+`#[cfg_attr(test, test_ensures(...))]` for a test-only contract. A helper function used only
+inside a wrapped contract carries the same `cfg`, or it is dead code in other builds.
 
 Import the attributes with `use contracts::*;`.
 
@@ -370,8 +397,8 @@ For a free function with both pre- and postconditions, prefer the combined
   refer to the return value.
 - Use the `->` implication operator for conditional guarantees; wrap complex operands in
   parentheses.
-- Document each precondition in the item's rustdoc `# Panics` section, so that callers can see
-  it without reading the attributes.
+- Document each precondition in the item's rustdoc `# Panics` section (a violation panics in
+  debug and test builds), so that callers can see it without reading the attributes.
 - Contracts complement tests; they do not replace them.
 
 ```rust
@@ -384,13 +411,13 @@ pub struct LineCursor {
     last_line: usize,
 }
 
-#[debug_invariant(self.line <= self.last_line, "cursor line is within the buffer")]
+#[invariant(self.line <= self.last_line, "cursor line is within the buffer")]
 impl LineCursor {
     /// Moves the cursor down by `count` lines, stopping at the last line.
     ///
     /// # Panics
     ///
-    /// Panics if `count` is zero (contract violation).
+    /// Panics in debug and test builds if `count` is zero (contract violation).
     #[requires(count > 0, "a motion count is at least 1")]
     #[ensures(self.line >= old(self.line), "moving down never moves up")]
     pub fn move_down(&mut self, count: usize) {
@@ -405,6 +432,7 @@ Write a test for each important contract that proves a violation is detected:
 
 ```rust
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "contracts are checked only with debug assertions")]
 #[should_panic(expected = "a motion count is at least 1")]
 fn move_down_rejects_zero_count() {
     let mut cursor = LineCursor::default();
@@ -412,9 +440,9 @@ fn move_down_rejects_zero_count() {
 }
 ```
 
-Contracts declared with `debug_*` are compiled out of release builds, and `override_log`
-converts non-`test_*` contract failures into log entries instead of panics; run contract tests
-under the default (debug) test profile without `contracts/override_log`.
+Contracts are checked only when debug assertions are on, so contract tests run under the
+default (debug) test profile. The `ignore` attribute makes `cargo test --release` skip them
+instead of reporting failures.
 
 ---
 
@@ -457,6 +485,14 @@ contract-guarded public interface. Create them as they are needed, not in advanc
   editor commands, and commands are executed by the engine. Key mappings stay data, not code.
 - **Keep `main.rs` thin.** All logic lives in the library crate so it can be tested and
   documented.
+- **Layer rules are enforced.** [`tests/layering.rs`](tests/layering.rs) fails if code under
+  `src/core/` uses `tokio`, `ratatui`, `crossterm`, `std::fs`, `std::process`, `std::net`,
+  `std::env`, `std::time::Instant`, `std::time::SystemTime`, `crate::ui`, `crate::app`, or a
+  service module; if `src/ui/` uses a service module or `crate::app`; or if a service module
+  (`env`, `files`, `config`, `testing`) uses `crate::ui`, `crate::app`, `ratatui`, or
+  `crossterm`. The core reads time only through `core::clock::Clock`. Plain data that both
+  layers need, such as `EnvId`, `EnvPath`, and `Location`, lives in the core
+  (`core::location`).
 
 ### 8.3 Core technology stack
 
@@ -474,7 +510,7 @@ them without a strong reason.
 | Syntax highlighting | [`tree-sitter`](https://docs.rs/tree-sitter) (0.27.x) plus per-language grammar crates | Grammars are compiled in behind Cargo features; loading grammars at runtime would need `unsafe` ([§6.3](#63-unsafe-code)). Grammar crates for the languages listed in design §9.2 may be added; others need approval. Parse in a background worker. Design: §9 |
 | Configuration | [`serde`](https://docs.rs/serde) (1.x) with [`toml`](https://docs.rs/toml) (1.x) | TOML files only; reject unknown keys (`deny_unknown_fields`) and report errors with file, line, and key path. Design: §17 |
 | SSH | [`openssh`](https://docs.rs/openssh) (0.11.x) with [`openssh-sftp-client`](https://docs.rs/openssh-sftp-client) (0.15.x) | Uses the system `ssh` with native multiplexing and `KnownHosts::Strict`; file I/O over SFTP. Build remote commands with `arg` (shell-escaped), never `raw_arg` with untrusted text. Design: §10.3 |
-| AI agents | [`agent-client-protocol`](https://docs.rs/agent-client-protocol) (5.x) | `via` is an ACP client only, on stable protocol v1. Agents run in the project's environment. Design: §16 |
+| AI agents | [`agent-client-protocol`](https://docs.rs/agent-client-protocol) (5.x) | `vied` is an ACP client only, on stable protocol v1. Agents run in the project's environment. Design: §16 |
 
 "Design" refers to the sections of
 [`designs/initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md).
@@ -494,10 +530,9 @@ when the decision was made; use the version in `Cargo.lock` once the crate is ad
 - **Initialize with `ratatui::try_init()`**, not `ratatui::init()`, because `init()` panics on
   failure. Call it after any other panic hooks are installed (ratatui installs a hook that
   restores the terminal), and call `ratatui::restore()` on every exit path.
-- **Use ratatui's re-exported crossterm** (`ratatui::crossterm`) so that there is only one
-  crossterm version in the dependency tree. If the crossterm `event-stream` feature is needed
-  for async input, add `crossterm` as a direct dependency pinned to the same version ratatui
-  uses, and confirm with `cargo tree --duplicates` that only one copy is present.
+- **Keep one crossterm.** vied depends on `crossterm` directly for its `event-stream`
+  feature, at the version ratatui uses. CI and the `pre-commit` hook fail if
+  `cargo tree --duplicates` shows a second copy; update both crates together.
 - **Redraw on demand.** Redraw when state changes or the terminal is resized, rather than on
   a fixed fast timer.
 - **Show control characters visibly.** ratatui's string-drawing helpers silently drop control
@@ -510,7 +545,7 @@ when the decision was made; use the version in `Cargo.lock` once the crate is ad
 
 ## 9. Async and Concurrency
 
-`via` uses [`tokio`](https://docs.rs/tokio) as its async runtime.
+`vied` uses [`tokio`](https://docs.rs/tokio) as its async runtime.
 
 - **The UI never blocks.** The input-and-render loop must not wait on disk, network, child
   processes, or other slow operations. Offload them to tokio tasks and deliver results through
@@ -549,7 +584,7 @@ when the decision was made; use the version in `Cargo.lock` once the crate is ad
   test name.
 - **Edge cases matter.** Test counts, empty buffers, the first and last lines, empty lines,
   multi-byte and wide characters, tabs, and line endings.
-- **Deviations are deliberate and documented.** Where `via` intentionally differs from Vim,
+- **Deviations are deliberate and documented.** Where `vied` intentionally differs from Vim,
   get the user's agreement, document the difference in user-facing documentation, and add a
   test that pins the new behavior.
 - **Unicode correctness.** Cursor movement and rendering operate on grapheme clusters and
@@ -639,8 +674,8 @@ Replacement strings in `:s` use the syntax of fancy-regex's default `Expander` (
 syntax as the `regex` crate), unchanged. Pass the user's replacement string to the expander
 as written; do not translate Perl replacement syntax.
 
-| Purpose | via (fancy-regex) | Perl |
-|---------|-------------------|------|
+| Purpose | vied (fancy-regex) | Perl |
+|---------|--------------------|------|
 | Numbered group | `$1`, `${1}` | `$1`, `${1}` |
 | Numbered group followed by a letter or `_` | `${1}x` only (`$1x` means a group named `1x`) | `${1}x` or `$1x` |
 | Numbered group followed by a digit | `${1}0` only (`$10` means group `10`) | `${1}0` only (`$10` means group `10`) |
@@ -671,7 +706,7 @@ as written; do not translate Perl replacement syntax.
 
 ## 11. Security
 
-`via` opens untrusted files, runs external programs, talks to remote hosts, and sends data to
+`vied` opens untrusted files, runs external programs, talks to remote hosts, and sends data to
 AI providers. Treat every boundary as hostile.
 
 - **Sanitize terminal output.** File contents, file names, Git output, LSP messages, and AI
@@ -732,8 +767,32 @@ AI providers. Treat every boundary as hostile.
 - **Tests are deterministic and hermetic.** They need no real terminal, network, SSH host,
   language server, or API key. Use fakes behind the traits described in
   [§8.2](#82-principles) and temporary directories for file-system tests.
-- **Rendering tests** draw into ratatui's `TestBackend` and assert on the resulting buffer;
-  they never need a real terminal.
+- **Rendering tests** draw into ratatui's `TestBackend` and compare the screen with `insta`
+  snapshots in `src/ui/snapshots/`; they never need a real terminal. Review every new or
+  changed snapshot before committing it; CI fails on unreviewed snapshots
+  (`INSTA_UPDATE=no`).
+- **Test fakes** (`MemoryEnv`, scripted processes, and later a fake language server and a fake
+  ACP agent) live in [`src/testing/`](src/testing/), compiled for the crate's own tests and
+  with the non-default `test-util` feature, and hidden from the documentation. Because
+  `--all-features` builds them as library code, they follow the production rules (no `unwrap`
+  or `expect`) and use only the library's own dependencies; helpers that need a
+  dev-dependency go in `tests/support/`. Integration tests that use them declare
+  `required-features = ["test-util"]` in `Cargo.toml`.
+- **Environment conformance.** Every `Environment` implementation passes the shared suite in
+  `src/testing/conformance.rs`, run by [`tests/env_conformance.rs`](tests/env_conformance.rs).
+- **End-to-end tests** in [`tests/pty.rs`](tests/pty.rs) run the real binary in a
+  pseudo-terminal (`portable-pty`) with a temporary home and XDG directories. They check what
+  is on screen through the harness's screen model, because ratatui writes only the cells that
+  change. Test-only hooks in the binary, such as `:DebugPanic`, exist only with the `test-util`
+  feature and run only when `VIED_TEST_HOOKS=1` is set.
+- **No process-global state in tests.** Code reads environment variables through an injected
+  lookup (`app::paths::EnvLookup`), so tests never call `std::env::set_var`, which is `unsafe`
+  in edition 2024. The core reads time through `core::clock::Clock`; tests use
+  `ManualClock`.
+- **Release-mode contracts.** [`tests/release_contracts.rs`](tests/release_contracts.rs)
+  compiles only without debug assertions; CI runs it with
+  `cargo test --release --test release_contracts` to check that violated preconditions return
+  errors instead of panicking (see [§7.1](#71-contracts-vs-error-handling)).
 - **Async tests** use `#[tokio::test]`. Tests involving timeouts or delays use paused time
   (`#[tokio::test(start_paused = true)]`, which requires the `test-util` feature in
   `[dev-dependencies]`) instead of real sleeps.
@@ -768,7 +827,7 @@ AI providers. Treat every boundary as hostile.
   ///
   /// ```
   /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-  /// let count = via::grammar::parse_count("3")?;
+  /// let count = vied::grammar::parse_count("3")?;
   /// assert_eq!(count, 3);
   /// # Ok(())
   /// # }
@@ -820,6 +879,8 @@ Notes:
   output. Do not silence it.
 - The `pre-commit` hook runs the same checks; passing them locally keeps commits from being
   rejected.
+- CI also runs on macOS, fails if a second copy of `crossterm` appears, and builds in release
+  mode, where it runs `cargo test --release --locked --test release_contracts`.
 
 ---
 

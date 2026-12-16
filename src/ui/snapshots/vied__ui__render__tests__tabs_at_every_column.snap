@@ -1,0 +1,16 @@
+---
+source: src/ui/render.rs
+expression: screen(&editor)
+---
+    x               
+-   x               
+--  x               
+--- x               
+----    x           
+-----   x           
+------  x           
+------- x           
+~                   
+ /t.txt   1,2-5 All 
+"/t.txt" 8L, 51B    
+cursor: 4,0

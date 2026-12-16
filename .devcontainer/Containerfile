@@ -1,0 +1,69 @@
+# Development image for vied: the Rust base image plus the tools that the integration tests
+# and manual checks in plans/implementation_plan_2026-12-16.md need.
+FROM ghcr.io/canonical/ubuntu-26.04-rust-1.97-devcontainer:latest
+
+# - podman, crun, fuse-overlayfs, uidmap, passt: container tests (M7), run with nested Podman.
+# - openssh-server: SSH tests (M7); the tests start their own sshd with a test configuration.
+# - clangd, golang-go, gopls: language-server tests (M5), with rust-analyzer below.
+# - nodejs: runs the Dev Containers CLI below.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clangd \
+        crun \
+        curl \
+        fuse-overlayfs \
+        golang-go \
+        gopls \
+        nodejs \
+        openssh-server \
+        passt \
+        podman \
+        uidmap \
+    && rm -rf /var/lib/apt/lists/*
+
+# rust-analyzer ships with the toolchain in the base image but is not on PATH.
+RUN toolchain_bin="$(dirname "$(readlink -f /usr/bin/cargo)")" \
+    && test -x "$toolchain_bin/rust-analyzer" \
+    && ln -sf "$toolchain_bin/rust-analyzer" /usr/local/bin/rust-analyzer
+
+# Lets Podman run containers inside this container (see the comments in the file).
+COPY containers.conf /etc/containers/containers.conf
+
+# Dev Containers CLI, for `:Container up` tests (M7). It has no runtime dependencies, so it is
+# installed from its registry tarball rather than with npm, which Ubuntu packages as hundreds
+# of separate packages.
+ARG DEVCONTAINERS_CLI_VERSION=0.92.0
+ARG DEVCONTAINERS_CLI_SHA256=377d0455fd852e5b0055a27ea7e0067c9ca3dac726e0e36506cd5a69d54998fb
+RUN set -eu; \
+    tmp="$(mktemp -d)"; \
+    curl -fsSLo "$tmp/cli.tgz" \
+        "https://registry.npmjs.org/@devcontainers/cli/-/cli-${DEVCONTAINERS_CLI_VERSION}.tgz"; \
+    echo "${DEVCONTAINERS_CLI_SHA256}  $tmp/cli.tgz" | sha256sum -c -; \
+    mkdir -p /usr/local/lib/devcontainers-cli; \
+    tar -xzf "$tmp/cli.tgz" -C /usr/local/lib/devcontainers-cli --strip-components=1; \
+    ln -sf /usr/local/lib/devcontainers-cli/devcontainer.js /usr/local/bin/devcontainer; \
+    rm -rf "$tmp"; \
+    devcontainer --version
+
+# Zellij, the project's terminal multiplexer, from its release binaries (Ubuntu does not
+# package it). Zellij publishes the hash of the binary inside each archive, so the extracted
+# binary is checked. The "no-web" build leaves out Zellij's web server.
+ARG ZELLIJ_VERSION=0.46.1
+ARG ZELLIJ_SHA256_X86_64=1d45bc1220ab1c5cc7b8279fa6bdb8f10c444085d943fa5711fcccf8b1bbbf6d
+ARG ZELLIJ_SHA256_AARCH64=715e4f4eb0d3df9712f996a85e833aa49a5e6dee0ae6f8bc2c0a9f439111fecf
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+        x86_64) sha256="$ZELLIJ_SHA256_X86_64" ;; \
+        aarch64) sha256="$ZELLIJ_SHA256_AARCH64" ;; \
+        *) echo "no Zellij binary for $arch" >&2; exit 1 ;; \
+    esac; \
+    tmp="$(mktemp -d)"; \
+    curl -fsSLo "$tmp/zellij.tar.gz" \
+        "https://github.com/zellij-org/zellij/releases/download/v${ZELLIJ_VERSION}/zellij-no-web-${arch}-unknown-linux-musl.tar.gz"; \
+    tar -xzf "$tmp/zellij.tar.gz" -C "$tmp" zellij; \
+    echo "${sha256}  $tmp/zellij" | sha256sum -c -; \
+    install -m 0755 "$tmp/zellij" /usr/local/bin/zellij; \
+    rm -rf "$tmp"; \
+    zellij --version

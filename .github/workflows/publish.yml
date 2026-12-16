@@ -17,7 +17,7 @@ jobs:
 
   publish:
     needs: check
-    if: github.repository == 'rmcnew/via'
+    if: github.repository == 'rmcnew/vied'
     runs-on: ubuntu-26.04
     environment: crates-io
     permissions:

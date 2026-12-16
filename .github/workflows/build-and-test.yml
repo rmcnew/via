@@ -18,8 +18,13 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Build, Lint, and Test
-    runs-on: ubuntu-latest
+    name: Build, Lint, and Test (${{ matrix.os }})
+    # vied supports Linux and macOS hosts (NFR-8).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
@@ -33,6 +38,8 @@ jobs:
             exit 1
           fi
           echo "All tracked filenames are valid ASCII."
+        # BSD grep on macOS has no -P; one platform is enough for this check.
+        if: runner.os == 'Linux'
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -53,6 +60,15 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps --all-features
 
+      - name: Check for a second copy of crossterm (AGENTS.md §8.4)
+        run: |
+          if cargo tree --locked --duplicates -e normal | grep -q '^crossterm '; then
+            echo "::error::Two versions of crossterm are in the dependency tree:"
+            cargo tree --locked --duplicates -e normal
+            exit 1
+          fi
+          echo "One version of crossterm."
+
       - name: Build all targets (cargo build)
         run: cargo build --locked --all-targets --all-features
 
@@ -62,8 +78,32 @@ jobs:
           INSTA_UPDATE: "no"
         run: cargo test --locked --all-targets --all-features
 
+      - name: Run doctests (cargo test --doc)
+        # `--all-targets` does not run doctests.
+        run: cargo test --locked --doc --all-features
+
       - name: Security audit dependencies (cargo audit)
+        if: runner.os == 'Linux'
         uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
+  release:
+    name: Release build and smoke test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build in release mode (cargo build --release)
+        run: cargo build --release --locked
+
+      - name: Check that contracts are compiled out of release builds (design D34)
+        run: cargo test --release --locked --test release_contracts

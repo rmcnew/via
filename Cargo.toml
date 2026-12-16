@@ -1,13 +1,53 @@
 [package]
-name = "via"
+name = "vied"
 version = "0.1.0"
 edition = "2024"
 authors = ["Richard Scott McNew"]
 description = "A text editor"
 license = "AGPL-3.0-only"
-repository = "https://github.com/rmcnew/via"
-#documentation = "https://docs.rs/via"  # uncomment after initial publishing to crates.io
+repository = "https://github.com/rmcnew/vied"
+#documentation = "https://docs.rs/vied"  # uncomment after initial publishing to crates.io
 rust-version = "1.97.1"
 
 [dependencies]
-contracts = "0.6.11"
+bytes = "1.12.2"
+clap = { version = "4", features = ["derive"] }
+# `override_debug` compiles contracts out of every release build, so a contract violation
+# never panics outside debug and test builds (AGENTS.md §7.1, design D34).
+contracts = { version = "0.6.11", features = ["override_debug"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
+ratatui = "0.30.2"
+ropey = "1.6.1"
+serde = { version = "1.0.230", features = ["derive"] }
+slotmap = "1.1.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "process", "io-util"] }
+tokio-util = { version = "0.7.20", features = ["time", "io"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "registry", "tracing-log"] }
+unicode-segmentation = "1.14.0"
+unicode-width = "0.2.3"
+
+[dev-dependencies]
+insta = "1.49.0"
+# Paused time in async tests (AGENTS.md §13).
+tokio = { version = "1.54.2", features = ["test-util"] }
+portable-pty = "0.9.0"
+proptest = "1.12.0"
+tempfile = "3.27.0"
+
+[features]
+# Test fakes in `src/testing/` and test-only hooks in the binary (AGENTS.md §13). Not for
+# release builds.
+test-util = []
+
+[[test]]
+name = "env_conformance"
+required-features = ["test-util"]
+
+[[test]]
+name = "pty"
+required-features = ["test-util"]
