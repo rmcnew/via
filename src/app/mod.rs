@@ -27,12 +27,14 @@ use self::event_loop::LoopChannels;
 use self::logging::LevelSource;
 use self::paths::{EnvLookup, PathsError, ProcessEnv};
 use self::registry::EnvRegistry;
+use crate::clipboard::{self, SystemClipboard};
 use crate::config::{self, Config};
-use crate::core::editor::{Editor, EditorConfig};
+use crate::core::editor::{ClipboardAccess, Editor, EditorConfig};
 use crate::core::event::{ExitStatus, ShutdownReason};
 use crate::core::location::{EnvPath, Location, PathError};
 use crate::env::{EnvHandle, LocalEnv};
 use crate::files::{self, FileRequest};
+use crate::persist::{self, PersistConfig, RecoveryRegistry, SkipList};
 use crate::ui;
 
 /// Capacity of the queue of file requests.
@@ -43,6 +45,8 @@ const SERVICE_QUEUE: usize = 256;
 const INPUT_QUEUE: usize = 1024;
 /// How long shutdown waits for a background task.
 const TASK_SHUTDOWN: Duration = Duration::from_secs(1);
+/// How long shutdown waits for the journal writer to flush or remove recovery data.
+const PERSIST_SHUTDOWN: Duration = Duration::from_secs(3);
 
 /// An error that stops vied from starting.
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +114,7 @@ async fn file_locations(files: &[PathBuf]) -> Result<Vec<Location>, AppError> {
 fn spawn_signals(
     tx: mpsc::Sender<ShutdownReason>,
     interrupt: Arc<AtomicBool>,
+    registry: RecoveryRegistry,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -134,6 +139,13 @@ fn spawn_signals(
                     continue;
                 }
             };
+            // Final snapshots first, independently of the event loop, which may be busy; the
+            // terminal may already be gone (SIGHUP), which does not matter here.
+            let registry = registry.clone();
+            match tokio::task::spawn_blocking(move || registry.write_final_snapshots()).await {
+                Ok(outcome) => tracing::info!(?reason, ?outcome, "wrote final recovery snapshots"),
+                Err(error) => tracing::warn!(%error, "could not write final recovery snapshots"),
+            }
             if tx.send(reason).await.is_err() {
                 break;
             }
@@ -174,7 +186,12 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
         .await
         .map_err(AppError::from)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "vied starting");
-    crash::install(dirs.crash_dir(), logging.recent());
+    let recovery = RecoveryRegistry::new();
+    crash::install(dirs.crash_dir(), logging.recent(), recovery.clone());
+    if args.recover && args.files.is_empty() {
+        print_recovery_list(&dirs).await;
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let registry = EnvRegistry::new(EnvHandle::new(Arc::new(LocalEnv::new())));
     let (config, config_errors) = if args.clean {
@@ -227,14 +244,52 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
         test_hooks,
         width: size.width,
         height: size.height,
+        clipboard: clipboard_access(&env),
+        interrupt: None,
+        cwd: std::env::current_dir()
+            .ok()
+            .and_then(|dir| EnvPath::from_local(&dir).ok()),
+        home: env
+            .var_os("HOME")
+            .and_then(|home| EnvPath::new(home.into_encoded_bytes()).ok()),
+        read_only: args.read_only,
+        binary: args.binary,
+        recover: args.recover,
+    };
+    let skip = skip_list(config.skip.as_deref(), &env).await;
+    let service_config = files::ServiceConfig {
+        max_file_size: config.max_file_size,
+        write: files::WriteConfig {
+            hash_limit: config.hash_limit,
+            backup_dir: private_dir(&dirs.backup_dir()).await,
+            runtime_backup_dir: match dirs.runtime_backup_dir() {
+                Some(dir) => private_dir(&dir).await,
+                None => None,
+            },
+        },
+        skip,
+    };
+    let persist_config = PersistConfig {
+        recovery_dir: private_path(&dirs.recovery_dir()).await,
+        runtime_recovery_dir: match dirs.runtime_recovery_dir() {
+            Some(dir) => private_path(&dir).await,
+            None => None,
+        },
+        sync_after: Duration::from_millis(config.journal_sync_ms),
+        ..PersistConfig::default()
+    };
+    let services = Services {
+        envs: registry,
+        files: service_config,
+        persist: persist_config,
+        recovery,
     };
     let status = run_editor(
         &mut terminal,
         editor_config,
         locations,
         &startup_errors,
-        registry,
-        config.max_file_size,
+        services,
     )
     .await;
     if let Err(error) = ui::terminal::leave() {
@@ -246,36 +301,230 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
     Ok(ExitCode::from(status.0))
 }
 
+/// Creates a private directory for the file service, or logs why it cannot.
+async fn private_dir(dir: &Path) -> Option<EnvPath> {
+    EnvPath::from_local(&private_path(dir).await?).ok()
+}
+
+/// Creates a private directory, or logs why it cannot.
+async fn private_path(dir: &Path) -> Option<PathBuf> {
+    match paths::ensure_private_dir(dir).await {
+        Ok(()) => Some(dir.to_path_buf()),
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "could not create a directory");
+            None
+        }
+    }
+}
+
+/// The persistence skip list: the configured patterns or the default list, with `$TMPDIR`
+/// standing for the temporary directory as given and in its canonical form (G26).
+async fn skip_list(patterns: Option<&[String]>, env: &impl EnvLookup) -> SkipList {
+    let tmpdir = env.var_os("TMPDIR").filter(|dir| !dir.is_empty());
+    let canonical = match &tmpdir {
+        Some(dir) => tokio::fs::canonicalize(dir).await.ok(),
+        None => None,
+    };
+    let tmpdirs: Vec<&[u8]> = tmpdir
+        .iter()
+        .map(|dir| dir.as_encoded_bytes())
+        .chain(
+            canonical
+                .iter()
+                .map(|dir| dir.as_os_str().as_encoded_bytes()),
+        )
+        .collect();
+    match patterns {
+        Some(patterns) => SkipList::new(patterns, &tmpdirs),
+        None => SkipList::defaults(&tmpdirs),
+    }
+}
+
+/// Prints the recovery data found, for `vied -r` (`:help -r`).
+async fn print_recovery_list(dirs: &paths::Dirs) {
+    use std::io::Write as _;
+    let roots: Vec<PathBuf> = std::iter::once(dirs.recovery_dir())
+        .chain(dirs.runtime_recovery_dir())
+        .collect();
+    let listed = tokio::task::spawn_blocking(move || {
+        roots
+            .into_iter()
+            .map(|root| {
+                let found = persist::store::list(&root).map_err(|e| e.to_string());
+                (root, found)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let report = recovery_report(&listed, std::time::SystemTime::now());
+    let mut stdout = io::stdout().lock();
+    let _ = stdout.write_all(report.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// The list `vied -r` prints. Paths and host names come from files and are shown with control
+/// characters made visible.
+fn recovery_report(
+    listed: &[(
+        PathBuf,
+        Result<Vec<persist::store::RecoveryListing>, String>,
+    )],
+    now: std::time::SystemTime,
+) -> String {
+    use crate::core::text::make_visible;
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut any = false;
+    for (root, found) in listed {
+        let root_name = make_visible(&root.to_string_lossy()).into_owned();
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                let _ = writeln!(out, "Could not read {root_name}: {}", make_visible(error));
+                continue;
+            }
+        };
+        for listing in found {
+            if !any {
+                out.push_str("Recovery data found:\n");
+                any = true;
+            }
+            let age = listing
+                .modified
+                .and_then(|at| now.duration_since(at).ok())
+                .map_or_else(|| "at an unknown time".to_string(), describe_age);
+            match &listing.header {
+                Ok(header) => {
+                    let name = header.location().map_or_else(
+                        || "(an unknown file)".to_string(),
+                        |location| {
+                            make_visible(&String::from_utf8_lossy(location.path.as_bytes()))
+                                .into_owned()
+                        },
+                    );
+                    let _ = writeln!(out, "  {name}");
+                    let _ = writeln!(
+                        out,
+                        "      made by process {} on host {}, {age}{}",
+                        header.pid,
+                        make_visible(&header.host),
+                        if listing.in_use { ", in use" } else { "" }
+                    );
+                }
+                Err(error) => {
+                    let dir = make_visible(&listing.dir.to_string_lossy()).into_owned();
+                    let _ = writeln!(out, "  {dir}");
+                    let _ = writeln!(out, "      damaged ({}), {age}", make_visible(error));
+                }
+            }
+        }
+    }
+    if !any {
+        out.push_str("No recovery data found.\n");
+    } else {
+        out.push_str("Run `vied -r FILE` to recover a file.\n");
+    }
+    out
+}
+
+fn describe_age(age: Duration) -> String {
+    let secs = age.as_secs();
+    match secs {
+        0..60 => "less than a minute ago".to_string(),
+        60..3600 => format!("{} minutes ago", secs / 60),
+        3600..86_400 => format!("{} hours ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+/// How the clipboard is reached: inside an SSH session the system clipboard belongs to the
+/// remote machine, so text goes through the terminal with OSC 52 (design §6.5).
+fn clipboard_access(env: &impl EnvLookup) -> ClipboardAccess {
+    if env.var_os("SSH_TTY").is_some_and(|v| !v.is_empty()) {
+        ClipboardAccess::WriteOnly
+    } else {
+        ClipboardAccess::ReadWrite
+    }
+}
+
+/// The services the editor starts with.
+struct Services {
+    envs: EnvRegistry,
+    files: files::ServiceConfig,
+    persist: PersistConfig,
+    recovery: RecoveryRegistry,
+}
+
 async fn run_editor(
     terminal: &mut ratatui::DefaultTerminal,
-    config: EditorConfig,
+    mut config: EditorConfig,
     locations: Vec<Location>,
     startup_errors: &[String],
-    registry: EnvRegistry,
-    max_file_size: u64,
+    services: Services,
 ) -> ExitStatus {
+    let Services {
+        envs: registry,
+        files: service_config,
+        persist: persist_config,
+        recovery,
+    } = services;
     let cancel = CancellationToken::new();
     let interrupt = Arc::new(AtomicBool::new(false));
     let (input_tx, input_rx) = mpsc::channel(INPUT_QUEUE);
     let (service_tx, service_rx) = mpsc::channel(SERVICE_QUEUE);
     let (signal_tx, signal_rx) = mpsc::channel(4);
     let (file_tx, file_rx) = mpsc::channel::<FileRequest>(FILE_QUEUE);
+    config.interrupt = Some(Arc::clone(&interrupt));
+    let clipboard_service = if config.clipboard == ClipboardAccess::ReadWrite {
+        match clipboard::spawn(Box::new(SystemClipboard::default()), service_tx.clone()) {
+            Ok(service) => Some(service),
+            Err(error) => {
+                tracing::warn!(%error, "could not start the clipboard service");
+                config.clipboard = ClipboardAccess::WriteOnly;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let persist = match persist::spawn(persist_config, recovery.clone(), service_tx.clone()) {
+        Ok(persist) => Some(persist),
+        Err(error) => {
+            tracing::warn!(%error, "could not start the journal writer");
+            None
+        }
+    };
 
     let mut editor = Editor::new(config, Arc::new(clock::SystemClock::new()));
     editor.report_errors(startup_errors);
+    if persist.is_none() {
+        editor.report_errors(&[
+            "vied: crash recovery is off: the journal writer could not be started".to_string(),
+        ]);
+    }
     let startup = editor.open(locations);
 
     let file_service = tokio::spawn(files::run_service(
         file_rx,
         service_tx,
         Arc::new(registry),
-        max_file_size,
+        service_config,
         cancel.child_token(),
     ));
     let input = ui::terminal::InputTask::spawn(input_tx, Arc::clone(&interrupt));
-    let signals = spawn_signals(signal_tx, interrupt, cancel.child_token());
+    let signals = spawn_signals(signal_tx, interrupt, recovery.clone(), cancel.child_token());
 
+    let (clipboard_tx, clipboard_thread) = clipboard_service.unzip();
+    let (persist_tx, persist_done) = persist.unzip();
     let mut dispatcher = Dispatcher::new(file_tx);
+    if let Some(sender) = clipboard_tx {
+        dispatcher = dispatcher.with_clipboard(sender);
+    }
+    if let Some(sender) = persist_tx {
+        dispatcher = dispatcher.with_persist(sender, recovery.clone());
+    }
     let channels = LoopChannels {
         input: input_rx,
         services: service_rx,
@@ -284,6 +533,23 @@ async fn run_editor(
     let status = event_loop::run(&mut editor, terminal, &mut dispatcher, channels, startup).await;
 
     cancel.cancel();
+    // A clean exit removes this session's recovery data; any other keeps it for recovery.
+    dispatcher.stop_persist(status == ExitStatus::SUCCESS);
+    // Closing the request channel ends the clipboard thread, which is not waited for: a
+    // clipboard call can block on a display server, and the process exits anyway.
+    drop(dispatcher);
+    if let Some(done) = persist_done
+        && tokio::time::timeout(PERSIST_SHUTDOWN, done).await.is_err()
+    {
+        tracing::warn!("the journal writer did not finish in time");
+    }
+    if status != ExitStatus::SUCCESS {
+        // Also when the loop ended (the terminal went away) before the signal task saw the
+        // signal; snapshots it already wrote are not written again.
+        let outcome = tokio::task::spawn_blocking(move || recovery.write_final_snapshots()).await;
+        tracing::info!(?outcome, "final recovery snapshots after an unclean exit");
+    }
+    drop(clipboard_thread);
     input.stop().await;
     stop_task("file service", file_service).await;
     stop_task("signals", signals).await;
@@ -293,6 +559,39 @@ async fn run_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_recovery_list_names_files_and_owners_visibly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::core::text::Text;
+        use crate::persist::format::SnapshotInfo;
+        use crate::persist::store;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("data");
+        let info = SnapshotInfo {
+            location: Location::local(EnvPath::new("/home/a/notes\u{1b}[2J.txt")?),
+            fingerprint: None,
+            pid: 7,
+            host: "box\u{7}".to_string(),
+        };
+        let _lock = store::lock(&dir)?;
+        let snapshot = store::write_snapshot(&dir, store::SNAPSHOT_TMP, &info, 1, &Text::new())?;
+        store::commit_snapshot(&dir, &snapshot)?;
+        let listed = store::list(tmp.path())?;
+        let modified = listed.first().and_then(|l| l.modified).ok_or("a listing")?;
+        let report = recovery_report(
+            &[(tmp.path().to_path_buf(), Ok(listed))],
+            modified + Duration::from_secs(300),
+        );
+        assert_eq!(
+            report,
+            "Recovery data found:\n  /home/a/notes^[[2J.txt\n      made by process 7 on host \
+             box^G, 5 minutes ago, in use\nRun `vied -r FILE` to recover a file.\n"
+        );
+        let none = recovery_report(&[(tmp.path().join("x"), Ok(Vec::new()))], modified);
+        assert_eq!(none, "No recovery data found.\n");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn file_names_are_simplified_like_vim() -> std::io::Result<()> {

@@ -1,0 +1,17 @@
+---
+source: src/ui/render.rs
+expression: styled_screen(&editor)
+---
+one         
+            
+three       
+~           
+ /v 3,1 All 
+-- VISUAL LI
+cursor: 0,2
+####........
+#...........
+######......
+............
+############
+............

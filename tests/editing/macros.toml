@@ -1,0 +1,69 @@
+# Macros (plan M1.9; :help recording).
+
+[[case]]
+name = "record_and_execute_a_macro"
+help = "q"
+before = "|a1\na2\na3"
+keys = "qaA!<Esc>jq@a@@"
+after = "a1!\na2!\na3|!"
+registers = { a = "A!\u001bj" }
+
+# Ends in Visual mode, which the harness cannot compare with Vim.
+[[case]]
+name = "macro_with_a_count"
+help = "@"
+before = "|1\n2\n3\n4"
+keys = "qax<C-v>jq"
+after = "\n|2\n3\n4"
+vim = false
+mode = "Visual(Block)"
+
+[[case]]
+name = "macro_count_runs_it_several_times"
+help = "@"
+before = "|abcdef"
+keys = "qaxq3@a"
+after = "|ef"
+
+[[case]]
+name = "a_failing_motion_ends_the_macro"
+help = "recording"
+before = "|a\nb\nc"
+keys = "qaA.<Esc>jq9@a"
+after = "a.\nb.\nc|."
+
+[[case]]
+name = "recursive_macro_stops_at_the_end"
+help = "recursive_mapping"
+before = "|1\n2\n3\n4"
+keys = 'qaqqaA;<Esc>j@aq@a'
+after = "1;\n2;\n3;\n4|;"
+
+[[case]]
+name = "uppercase_register_appends_to_a_macro"
+help = "q"
+before = "|abcd"
+keys = "qaxqqAxq@a"
+after = "|"
+registers = { a = "xx" }
+
+[[case]]
+name = "execute_a_yanked_line_as_keys"
+help = "@"
+before = "|dw\nfoo bar"
+keys = '"ay$j@a'
+after = "dw\n|bar"
+
+[[case]]
+name = "macro_with_insert_and_special_keys"
+help = "q"
+before = "|x"
+keys = "qaiab<BS>c<Left>d<Esc>qu@a"
+after = "aa|dccx"
+
+[[case]]
+name = "dot_inside_a_macro"
+help = "q"
+before = "|a b c d e"
+keys = "dwqa.q@a"
+after = "|d e"

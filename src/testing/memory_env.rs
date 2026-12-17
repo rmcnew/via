@@ -11,8 +11,8 @@ use futures::{FutureExt, StreamExt};
 
 use crate::env::{
     ByteStream, Child, ChildControl, ChildOutput, ChildStdin, CommandSpec, DirEntry, EnvError,
-    EnvErrorKind, EnvId, EnvOp, EnvPath, Environment, FileKind, FileStat, ProcessStatus,
-    RemoveKind,
+    EnvErrorKind, EnvId, EnvOp, EnvPath, Environment, FileKind, FileStat, MAX_SYMLINKS,
+    ProcessStatus, RemoveKind, WriteMethod, WriteOptions, WriteReport,
 };
 
 /// A process that [`MemoryEnv`] pretends to run.
@@ -34,24 +34,133 @@ pub struct ScriptedProcess {
 
 #[derive(Debug, Clone)]
 enum Node {
-    File {
-        data: Bytes,
-        modified: u64,
-        mode: u32,
+    /// A name for the file with this inode number; several names make hard links.
+    File(u64),
+    Dir {
+        writable: bool,
     },
-    Dir,
+    Symlink(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+struct Inode {
+    data: Bytes,
+    modified: u64,
+    mode: u32,
+}
+
+/// A step of [`Environment::write_stream`] at which [`MemoryEnv::fail_write_at`] can make a
+/// write fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStep {
+    /// Creating the temporary file.
+    CreateTemp,
+    /// Writing the data: the failure comes after half of it is written.
+    Data,
+    /// Syncing the written file.
+    Sync,
+    /// Giving the new file the original's permissions.
+    Permissions,
+    /// Renaming the temporary file over the target.
+    Rename,
+    /// Syncing the directory after the rename.
+    SyncDir,
+    /// Copying the original before an in-place write.
+    Backup,
+    /// Opening the target for an in-place write.
+    OpenInPlace,
+    /// Restoring the original after a failed in-place write.
+    Restore,
 }
 
 #[derive(Debug, Default)]
 struct State {
     nodes: BTreeMap<Vec<u8>, Node>,
+    inodes: BTreeMap<u64, Inode>,
+    next_inode: u64,
     tick: u64,
     chunk_size: Option<usize>,
     reads: BTreeMap<Vec<u8>, usize>,
     change_on_read: BTreeMap<Vec<u8>, usize>,
     grow_on_read: BTreeMap<Vec<u8>, Bytes>,
     failures: Vec<(EnvOp, EnvErrorKind)>,
+    write_failures: Vec<(WriteStep, EnvErrorKind)>,
     processes: Vec<ScriptedProcess>,
+    unique: u64,
+}
+
+impl State {
+    fn new_inode(&mut self, data: Bytes, mode: u32) -> u64 {
+        self.tick += 1;
+        self.next_inode += 1;
+        let inode = Inode {
+            data,
+            modified: self.tick,
+            mode,
+        };
+        self.inodes.insert(self.next_inode, inode);
+        self.next_inode
+    }
+
+    /// Drops inodes that no name refers to any more.
+    fn collect(&mut self) {
+        let used: std::collections::BTreeSet<u64> = self
+            .nodes
+            .values()
+            .filter_map(|n| match n {
+                Node::File(ino) => Some(*ino),
+                _ => None,
+            })
+            .collect();
+        self.inodes.retain(|ino, _| used.contains(ino));
+    }
+
+    fn links(&self, ino: u64) -> usize {
+        self.nodes
+            .values()
+            .filter(|n| matches!(n, Node::File(i) if *i == ino))
+            .count()
+    }
+
+    /// Follows symbolic links from `path`; the result need not exist.
+    fn resolve(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let mut current = path.to_vec();
+        for _ in 0..=MAX_SYMLINKS {
+            match self.nodes.get(&current) {
+                Some(Node::Symlink(target)) => {
+                    current = if target.starts_with(b"/") {
+                        target.clone()
+                    } else {
+                        let dir = parent_of(&current).unwrap_or(b"/");
+                        if dir == b"/" {
+                            [b"/", target.as_slice()].concat()
+                        } else {
+                            [dir, b"/", target.as_slice()].concat()
+                        }
+                    };
+                }
+                _ => return Some(current),
+            }
+        }
+        None
+    }
+
+    fn file(&self, key: &[u8]) -> Option<(u64, &Inode)> {
+        match self.nodes.get(key) {
+            Some(Node::File(ino)) => self.inodes.get(ino).map(|inode| (*ino, inode)),
+            _ => None,
+        }
+    }
+
+    fn take_write_failure(&mut self, step: WriteStep) -> Option<EnvErrorKind> {
+        let pos = self.write_failures.iter().position(|(s, _)| *s == step)?;
+        Some(self.write_failures.remove(pos).1)
+    }
+
+    fn unique(&mut self) -> u64 {
+        self.unique += 1;
+        self.unique
+    }
 }
 
 /// An in-memory file system with fault injection, read counting, and scripted processes.
@@ -76,12 +185,51 @@ fn is_child_of(candidate: &[u8], dir: &[u8]) -> bool {
     candidate.len() > prefix.len() && candidate.starts_with(&prefix)
 }
 
+fn file_stat(inode: &Inode) -> FileStat {
+    FileStat {
+        kind: FileKind::File,
+        size: u64::try_from(inode.data.len()).unwrap_or(u64::MAX),
+        modified: SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(inode.modified)),
+        mode: inode.mode,
+        read_only: inode.mode & 0o222 == 0,
+    }
+}
+
+fn env_path(key: &[u8], op: EnvOp, fallback: &EnvPath) -> Result<EnvPath, EnvError> {
+    EnvPath::new(key.to_vec()).map_err(|e| {
+        EnvError::new(
+            op,
+            Some(fallback),
+            EnvErrorKind::InvalidInput,
+            &e.to_string(),
+        )
+    })
+}
+
+/// Removes a temporary file if a write does not finish, including on cancellation.
+struct TempGuard {
+    state: Arc<Mutex<State>>,
+    key: Option<Vec<u8>>,
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.nodes.remove(&key);
+            state.collect();
+        }
+    }
+}
+
 impl MemoryEnv {
     /// Creates an empty file system with only `/`.
     #[must_use]
     pub fn new() -> Self {
         let env = Self::default();
-        env.lock().nodes.insert(b"/".to_vec(), Node::Dir);
+        env.lock()
+            .nodes
+            .insert(b"/".to_vec(), Node::Dir { writable: true });
         env
     }
 
@@ -89,32 +237,88 @@ impl MemoryEnv {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Adds or replaces a file, creating its parent directories.
-    pub fn add_file(&self, path: &EnvPath, data: impl Into<Bytes>) {
-        let mut state = self.lock();
-        state.tick += 1;
-        let tick = state.tick;
-        let mut dir = parent_of(path.as_bytes()).map(<[u8]>::to_vec);
+    fn add_parents(state: &mut State, path: &[u8]) {
+        let mut dir = parent_of(path).map(<[u8]>::to_vec);
         while let Some(d) = dir {
-            state.nodes.entry(d.clone()).or_insert(Node::Dir);
+            state
+                .nodes
+                .entry(d.clone())
+                .or_insert(Node::Dir { writable: true });
             dir = parent_of(&d)
                 .filter(|p| *p != d.as_slice())
                 .map(<[u8]>::to_vec);
         }
-        state.nodes.insert(
-            path.as_bytes().to_vec(),
-            Node::File {
-                data: data.into(),
-                modified: tick,
-                mode: 0o644,
-            },
-        );
+    }
+
+    /// Adds or replaces a file, creating its parent directories. A file that exists keeps its
+    /// hard links and mode.
+    pub fn add_file(&self, path: &EnvPath, data: impl Into<Bytes>) {
+        let mut state = self.lock();
+        Self::add_parents(&mut state, path.as_bytes());
+        let key = state
+            .resolve(path.as_bytes())
+            .unwrap_or_else(|| path.as_bytes().to_vec());
+        let data = data.into();
+        if let Some((ino, _)) = state.file(&key) {
+            state.tick += 1;
+            let tick = state.tick;
+            if let Some(inode) = state.inodes.get_mut(&ino) {
+                inode.data = data;
+                inode.modified = tick;
+            }
+            return;
+        }
+        let ino = state.new_inode(data, 0o644);
+        state.nodes.insert(key, Node::File(ino));
+        state.collect();
+    }
+
+    /// Adds a symbolic link at `link` to `target`, creating the parent directories.
+    pub fn add_symlink(&self, link: &EnvPath, target: &[u8]) {
+        let mut state = self.lock();
+        Self::add_parents(&mut state, link.as_bytes());
+        state
+            .nodes
+            .insert(link.as_bytes().to_vec(), Node::Symlink(target.to_vec()));
+        state.collect();
+    }
+
+    /// Adds `link` as another name (a hard link) for the file `existing`.
+    pub fn add_hard_link(&self, existing: &EnvPath, link: &EnvPath) {
+        let mut state = self.lock();
+        if let Some((ino, _)) = state.file(existing.as_bytes()) {
+            Self::add_parents(&mut state, link.as_bytes());
+            state
+                .nodes
+                .insert(link.as_bytes().to_vec(), Node::File(ino));
+            state.collect();
+        }
+    }
+
+    /// Returns the number of names a file has.
+    #[must_use]
+    pub fn link_count(&self, path: &EnvPath) -> usize {
+        let state = self.lock();
+        state
+            .file(path.as_bytes())
+            .map_or(0, |(ino, _)| state.links(ino))
+    }
+
+    /// Makes a directory writable or not; files in a directory that is not writable are
+    /// written in place.
+    pub fn set_dir_writable(&self, path: &EnvPath, value: bool) {
+        if let Some(Node::Dir { writable }) = self.lock().nodes.get_mut(path.as_bytes()) {
+            *writable = value;
+        }
     }
 
     /// Sets a file's permission bits.
     pub fn set_mode(&self, path: &EnvPath, new_mode: u32) {
-        if let Some(Node::File { mode, .. }) = self.lock().nodes.get_mut(path.as_bytes()) {
-            *mode = new_mode;
+        let mut state = self.lock();
+        if let Some((ino, _)) = state.file(path.as_bytes())
+            && let Some(inode) = state.inodes.get_mut(&ino)
+        {
+            inode.mode = new_mode;
         }
     }
 
@@ -149,6 +353,11 @@ impl MemoryEnv {
         self.lock().failures.push((op, kind));
     }
 
+    /// Makes the next write fail at `step` with `kind`.
+    pub fn fail_write_at(&self, step: WriteStep, kind: EnvErrorKind) {
+        self.lock().write_failures.push((step, kind));
+    }
+
     /// Adds a process that [`Environment::spawn`] can start.
     pub fn script_process(&self, process: ScriptedProcess) {
         self.lock().processes.push(process);
@@ -161,6 +370,246 @@ impl MemoryEnv {
             return Err(EnvError::new(op, path, kind, "injected failure"));
         }
         Ok(())
+    }
+
+    /// Takes an injected failure for `step`, as an error about `path`.
+    fn step(&self, step: WriteStep, path: &EnvPath) -> Result<(), EnvError> {
+        match self.lock().take_write_failure(step) {
+            Some(kind) => Err(EnvError::new(
+                EnvOp::Write,
+                Some(path),
+                kind,
+                "injected failure",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    async fn write(
+        &self,
+        path: &EnvPath,
+        mut data: ByteStream,
+        options: &WriteOptions,
+    ) -> Result<WriteReport, EnvError> {
+        self.injected(EnvOp::Write, Some(path))?;
+        let (target, existing, in_place) = {
+            let state = self.lock();
+            let key = state.resolve(path.as_bytes()).ok_or_else(|| {
+                EnvError::new(
+                    EnvOp::Write,
+                    Some(path),
+                    EnvErrorKind::SymlinkLoop,
+                    "too many levels of symbolic links",
+                )
+            })?;
+            let target = env_path(&key, EnvOp::Write, path)?;
+            let dir_writable = match parent_of(&key).and_then(|p| state.nodes.get(p)) {
+                Some(Node::Dir { writable }) => *writable,
+                _ => return Err(not_found(EnvOp::Write, &target)),
+            };
+            let existing = match state.nodes.get(&key) {
+                Some(Node::File(ino)) => Some(*ino),
+                Some(Node::Dir { .. }) => {
+                    return Err(EnvError::io(
+                        EnvOp::Write,
+                        Some(&target),
+                        io::Error::from(io::ErrorKind::IsADirectory),
+                    ));
+                }
+                Some(Node::Symlink(_)) | None => None,
+            };
+            let in_place = existing.is_some_and(|ino| state.links(ino) > 1 || !dir_writable);
+            if existing.is_none() && !dir_writable {
+                return Err(EnvError::io(
+                    EnvOp::Write,
+                    Some(&target),
+                    io::Error::from(io::ErrorKind::PermissionDenied),
+                ));
+            }
+            (target, existing, in_place)
+        };
+        let mut chunks = Vec::new();
+        let (method, bytes) = if let Some(ino) = existing.filter(|_| in_place) {
+            let backup = self.backup(&target, ino, options)?;
+            let fail = |e: EnvError| e.with_backup(backup.clone());
+            self.step(WriteStep::OpenInPlace, &target).map_err(fail)?;
+            let mut received = Vec::new();
+            let mut result = Ok(());
+            while let Some(chunk) = data.next().await {
+                match chunk {
+                    Ok(chunk) => received.extend_from_slice(&chunk),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            let result = result
+                .and_then(|()| self.step(WriteStep::Data, &target))
+                .and_then(|()| self.step(WriteStep::Sync, &target));
+            match result {
+                Ok(()) => {
+                    let mut state = self.lock();
+                    state.tick += 1;
+                    let tick = state.tick;
+                    if let Some(inode) = state.inodes.get_mut(&ino) {
+                        inode.data = Bytes::from(received.clone());
+                        inode.modified = tick;
+                    }
+                    state.nodes.remove(backup.as_bytes());
+                    state.collect();
+                }
+                Err(error) => {
+                    self.fail_in_place(ino, &received, &backup);
+                    return Err(fail(error));
+                }
+            }
+            (WriteMethod::InPlace, received.len())
+        } else {
+            let temp_key = {
+                let mut state = self.lock();
+                let name = target.file_name().unwrap_or_default().to_vec();
+                let n = state.unique();
+                let dir = parent_of(target.as_bytes()).unwrap_or(b"/").to_vec();
+                let sep: &[u8] = if dir == b"/" { b"" } else { b"/" };
+                [
+                    dir.as_slice(),
+                    sep,
+                    b".",
+                    &name,
+                    format!(".vied-{n}.tmp").as_bytes(),
+                ]
+                .concat()
+            };
+            let temp = env_path(&temp_key, EnvOp::Write, &target)?;
+            self.step(WriteStep::CreateTemp, &target)?;
+            let mut guard = TempGuard {
+                state: Arc::clone(&self.state),
+                key: Some(temp_key.clone()),
+            };
+            {
+                let mut state = self.lock();
+                let ino = state.new_inode(Bytes::new(), 0o600);
+                state.nodes.insert(temp_key.clone(), Node::File(ino));
+            }
+            while let Some(chunk) = data.next().await {
+                chunks.extend_from_slice(&chunk?);
+            }
+            let set_temp = |data: &[u8]| {
+                let mut state = self.lock();
+                if let Some((ino, _)) = state.file(&temp_key)
+                    && let Some(inode) = state.inodes.get_mut(&ino)
+                {
+                    inode.data = Bytes::from(data.to_vec());
+                }
+            };
+            if let Err(error) = self.step(WriteStep::Data, &target) {
+                set_temp(chunks.get(..chunks.len() / 2).unwrap_or_default());
+                return Err(error);
+            }
+            set_temp(&chunks);
+            self.step(WriteStep::Sync, &target)?;
+            self.step(WriteStep::Permissions, &target)?;
+            self.step(WriteStep::Rename, &target)?;
+            {
+                let mut state = self.lock();
+                let mode = existing
+                    .and_then(|ino| state.inodes.get(&ino))
+                    .map_or(0o644, |inode| inode.mode);
+                if let Some((ino, _)) = state.file(&temp_key) {
+                    state.tick += 1;
+                    let tick = state.tick;
+                    if let Some(inode) = state.inodes.get_mut(&ino) {
+                        inode.mode = mode;
+                        inode.modified = tick;
+                    }
+                    state.nodes.remove(&temp_key);
+                    state
+                        .nodes
+                        .insert(target.as_bytes().to_vec(), Node::File(ino));
+                    state.collect();
+                }
+            }
+            guard.key = None;
+            drop(temp);
+            self.step(WriteStep::SyncDir, &target)?;
+            (WriteMethod::Replaced, chunks.len())
+        };
+        let state = self.lock();
+        let stat = state
+            .file(target.as_bytes())
+            .map(|(_, inode)| file_stat(inode))
+            .ok_or_else(|| not_found(EnvOp::Write, &target))?;
+        Ok(WriteReport {
+            target,
+            method,
+            created: existing.is_none(),
+            bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
+            stat,
+        })
+    }
+
+    /// Copies the file with inode `ino` into the backup directory.
+    fn backup(
+        &self,
+        target: &EnvPath,
+        ino: u64,
+        options: &WriteOptions,
+    ) -> Result<EnvPath, EnvError> {
+        let Some(dir) = &options.backup_dir else {
+            return Err(EnvError::new(
+                EnvOp::Write,
+                Some(target),
+                EnvErrorKind::PermissionDenied,
+                "it must be written in place and there is no backup directory",
+            ));
+        };
+        self.step(WriteStep::Backup, target)?;
+        let mut state = self.lock();
+        if !matches!(state.nodes.get(dir.as_bytes()), Some(Node::Dir { .. })) {
+            return Err(not_found(EnvOp::Write, dir));
+        }
+        let n = state.unique();
+        let name = String::from_utf8_lossy(target.file_name().unwrap_or_default()).into_owned();
+        let backup = dir
+            .join(format!("{name}.{n}.bak").as_bytes())
+            .map_err(|e| {
+                EnvError::new(
+                    EnvOp::Write,
+                    Some(target),
+                    EnvErrorKind::InvalidInput,
+                    &e.to_string(),
+                )
+            })?;
+        let data = state
+            .inodes
+            .get(&ino)
+            .map(|inode| inode.data.clone())
+            .unwrap_or_default();
+        let copy = state.new_inode(data, 0o600);
+        state
+            .nodes
+            .insert(backup.as_bytes().to_vec(), Node::File(copy));
+        Ok(backup)
+    }
+
+    /// After a failed in-place write: the target holds part of the data, then the original
+    /// is restored from the backup unless restoring fails too.
+    fn fail_in_place(&self, ino: u64, received: &[u8], backup: &EnvPath) {
+        let mut state = self.lock();
+        let restore_fails = state.take_write_failure(WriteStep::Restore).is_some();
+        let original = state.file(backup.as_bytes()).map(|(_, i)| i.data.clone());
+        if let Some(inode) = state.inodes.get_mut(&ino) {
+            inode.data = Bytes::from(
+                received
+                    .get(..received.len() / 2)
+                    .unwrap_or_default()
+                    .to_vec(),
+            );
+            if !restore_fails && let Some(original) = original {
+                inode.data = original;
+            }
+        }
     }
 }
 
@@ -178,45 +627,44 @@ impl Environment for MemoryEnv {
             self.injected(EnvOp::Read, Some(path))?;
             let mut state = self.lock();
             let key = path.as_bytes().to_vec();
-            let mut data = match state.nodes.get(&key) {
-                Some(Node::File { data, .. }) => data.clone(),
-                Some(Node::Dir) => {
+            let resolved = state.resolve(&key).unwrap_or_else(|| key.clone());
+            let ino = match state.nodes.get(&resolved) {
+                Some(Node::File(ino)) => *ino,
+                Some(Node::Dir { .. }) => {
                     return Err(EnvError::io(
                         EnvOp::Read,
                         Some(path),
                         io::Error::from(io::ErrorKind::IsADirectory),
                     ));
                 }
-                None => return Err(not_found(EnvOp::Read, path)),
+                Some(Node::Symlink(_)) | None => return Err(not_found(EnvOp::Read, path)),
             };
             *state.reads.entry(key.clone()).or_insert(0) += 1;
             // Simulate a writer that changes the file while vied reads it.
-            if let Some(remaining) = state.change_on_read.get_mut(&key)
-                && *remaining > 0
-            {
-                *remaining -= 1;
-                state.tick += 1;
-                let tick = state.tick;
-                if let Some(Node::File { data, modified, .. }) = state.nodes.get_mut(&key) {
-                    let mut changed = data.to_vec();
-                    changed.push(b'!');
-                    *data = Bytes::from(changed);
-                    *modified = tick;
+            let change = match state.change_on_read.get_mut(&key) {
+                Some(remaining) if *remaining > 0 => {
+                    *remaining -= 1;
+                    true
                 }
+                _ => false,
+            };
+            let grow = state.grow_on_read.remove(&key);
+            state.tick += 1;
+            let tick = state.tick;
+            let Some(inode) = state.inodes.get_mut(&ino) else {
+                return Err(not_found(EnvOp::Read, path));
+            };
+            if change {
+                let mut changed = inode.data.to_vec();
+                changed.push(b'!');
+                inode.data = Bytes::from(changed);
+                inode.modified = tick;
             }
-            if let Some(extra) = state.grow_on_read.remove(&key) {
-                state.tick += 1;
-                let tick = state.tick;
-                if let Some(Node::File {
-                    data: stored,
-                    modified,
-                    ..
-                }) = state.nodes.get_mut(&key)
-                {
-                    *stored = Bytes::from([stored.as_ref(), extra.as_ref()].concat());
-                    *modified = tick;
-                    data = stored.clone();
-                }
+            let mut data = inode.data.clone();
+            if let Some(extra) = grow {
+                inode.data = Bytes::from([inode.data.as_ref(), extra.as_ref()].concat());
+                inode.modified = tick;
+                data = inode.data.clone();
             }
             let size = state.chunk_size.unwrap_or(data.len().max(1));
             let chunks: Vec<Result<Bytes, EnvError>> = (0..data.len())
@@ -232,26 +680,23 @@ impl Environment for MemoryEnv {
         async move {
             self.injected(EnvOp::Stat, Some(path))?;
             let state = self.lock();
-            match state.nodes.get(path.as_bytes()) {
-                Some(Node::File {
-                    data,
-                    modified,
-                    mode,
-                }) => Ok(FileStat {
-                    kind: FileKind::File,
-                    size: u64::try_from(data.len()).unwrap_or(u64::MAX),
-                    modified: SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(*modified)),
-                    mode: *mode,
-                    read_only: mode & 0o222 == 0,
-                }),
-                Some(Node::Dir) => Ok(FileStat {
+            let key = state
+                .resolve(path.as_bytes())
+                .unwrap_or_else(|| path.as_bytes().to_vec());
+            match state.nodes.get(&key) {
+                Some(Node::File(ino)) => state
+                    .inodes
+                    .get(ino)
+                    .map(file_stat)
+                    .ok_or_else(|| not_found(EnvOp::Stat, path)),
+                Some(Node::Dir { writable }) => Ok(FileStat {
                     kind: FileKind::Directory,
                     size: 0,
                     modified: None,
-                    mode: 0o755,
-                    read_only: false,
+                    mode: if *writable { 0o755 } else { 0o555 },
+                    read_only: !writable,
                 }),
-                None => Err(not_found(EnvOp::Stat, path)),
+                Some(Node::Symlink(_)) | None => Err(not_found(EnvOp::Stat, path)),
             }
         }
         .boxed()
@@ -262,8 +707,8 @@ impl Environment for MemoryEnv {
             self.injected(EnvOp::ListDir, Some(path))?;
             let state = self.lock();
             match state.nodes.get(path.as_bytes()) {
-                Some(Node::Dir) => {}
-                Some(Node::File { .. }) => {
+                Some(Node::Dir { .. }) => {}
+                Some(Node::File(_) | Node::Symlink(_)) => {
                     return Err(EnvError::io(
                         EnvOp::ListDir,
                         Some(path),
@@ -284,8 +729,9 @@ impl Environment for MemoryEnv {
                         .unwrap_or_default()
                         .to_vec(),
                     kind: match node {
-                        Node::File { .. } => FileKind::File,
-                        Node::Dir => FileKind::Directory,
+                        Node::File(_) => FileKind::File,
+                        Node::Dir { .. } => FileKind::Directory,
+                        Node::Symlink(_) => FileKind::Symlink,
                     },
                 })
                 .collect())
@@ -306,8 +752,8 @@ impl Environment for MemoryEnv {
                 ));
             }
             match parent_of(&key).and_then(|p| state.nodes.get(p)) {
-                Some(Node::Dir) => {
-                    state.nodes.insert(key, Node::Dir);
+                Some(Node::Dir { .. }) => {
+                    state.nodes.insert(key, Node::Dir { writable: true });
                     Ok(())
                 }
                 _ => Err(not_found(EnvOp::CreateDir, path)),
@@ -340,6 +786,7 @@ impl Environment for MemoryEnv {
                 state.nodes.insert([to.as_bytes(), suffix].concat(), child);
             }
             state.nodes.insert(to.as_bytes().to_vec(), node);
+            state.collect();
             Ok(())
         }
         .boxed()
@@ -364,18 +811,23 @@ impl Environment for MemoryEnv {
             };
             match (state.nodes.get(&key), kind) {
                 (None, _) => return Err(not_found(EnvOp::Remove, path)),
-                (Some(Node::File { .. }), RemoveKind::File)
-                | (Some(Node::Dir), RemoveKind::Tree) => {}
-                (Some(Node::Dir), RemoveKind::EmptyDir) if !has_children => {}
-                (Some(Node::Dir), RemoveKind::EmptyDir) => {
+                (Some(Node::File(_) | Node::Symlink(_)), RemoveKind::File)
+                | (Some(Node::Dir { .. }), RemoveKind::Tree) => {}
+                (Some(Node::Dir { .. }), RemoveKind::EmptyDir) if !has_children => {}
+                (Some(Node::Dir { .. }), RemoveKind::EmptyDir) => {
                     return wrong(io::ErrorKind::DirectoryNotEmpty);
                 }
-                (Some(Node::Dir), RemoveKind::File) => return wrong(io::ErrorKind::IsADirectory),
-                (Some(Node::File { .. }), _) => return wrong(io::ErrorKind::NotADirectory),
+                (Some(Node::Dir { .. }), RemoveKind::File) => {
+                    return wrong(io::ErrorKind::IsADirectory);
+                }
+                (Some(Node::File(_) | Node::Symlink(_)), _) => {
+                    return wrong(io::ErrorKind::NotADirectory);
+                }
             }
             state
                 .nodes
                 .retain(|k, _| *k != key && !is_child_of(k, &key));
+            state.collect();
             Ok(())
         }
         .boxed()
@@ -384,13 +836,24 @@ impl Environment for MemoryEnv {
     fn canonicalize<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<EnvPath, EnvError>> {
         async move {
             self.injected(EnvOp::Canonicalize, Some(path))?;
-            if self.lock().nodes.contains_key(path.as_bytes()) {
-                Ok(path.clone())
-            } else {
-                Err(not_found(EnvOp::Canonicalize, path))
+            let state = self.lock();
+            match state.resolve(path.as_bytes()) {
+                Some(key) if state.nodes.contains_key(&key) => {
+                    env_path(&key, EnvOp::Canonicalize, path)
+                }
+                _ => Err(not_found(EnvOp::Canonicalize, path)),
             }
         }
         .boxed()
+    }
+
+    fn write_stream<'a>(
+        &'a self,
+        path: &'a EnvPath,
+        data: ByteStream,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<WriteReport, EnvError>> {
+        self.write(path, data, options).boxed()
     }
 
     fn spawn<'a>(&'a self, command: &'a CommandSpec) -> BoxFuture<'a, Result<Child, EnvError>> {

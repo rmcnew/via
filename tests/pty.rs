@@ -127,6 +127,8 @@ impl Vied {
         cmd.env("XDG_CONFIG_HOME", home.path().join("config"));
         cmd.env("XDG_STATE_HOME", home.path().join("state"));
         cmd.env("XDG_CACHE_HOME", home.path().join("cache"));
+        // As in a login session on Linux; files under /tmp keep their recovery data here.
+        cmd.env("XDG_RUNTIME_DIR", home.path().join("runtime"));
         cmd.env("TERM", "xterm-256color");
         cmd.env_remove("VIED_LOG");
         if test_hooks {
@@ -190,6 +192,31 @@ impl Vied {
         Ok(())
     }
 
+    /// Sends a signal (`TERM`, `HUP`, `KILL`) to vied.
+    fn signal(&self, name: &str) -> Result<(), Box<dyn Error>> {
+        let pid = self.child.process_id().ok_or("no process id")?;
+        let status = std::process::Command::new("kill")
+            .args([format!("-{name}"), pid.to_string()])
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("kill -{name} failed").into())
+        }
+    }
+
+    /// Waits until vied exits, whatever its status, and returns its home for another run.
+    fn into_home(mut self) -> Result<tempfile::TempDir, Box<dyn Error>> {
+        let deadline = Instant::now() + TIMEOUT;
+        while self.child.try_wait()?.is_none() {
+            if Instant::now() > deadline {
+                return Err("vied did not exit".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(self._home)
+    }
+
     fn wait_exit(&mut self) -> Result<u32, Box<dyn Error>> {
         let deadline = Instant::now() + TIMEOUT;
         while Instant::now() < deadline {
@@ -227,8 +254,10 @@ fn opens_scrolls_and_quits_cleanly() -> Result<(), Box<dyn Error>> {
     );
     vied.type_keys("50j")?;
     vied.wait_for("51,1")?;
-    // 'scrolloff' keeps 5 lines below the cursor on row51, so the last row shows row56.
-    assert_eq!(vied.screen()[21].trim_end(), "row56");
+    // A jump this far puts the cursor line in the middle (Vim's scroll_cursor_halfway()):
+    // rows 41 to 62 are shown, as in Vim in a 24-line terminal.
+    assert_eq!(vied.screen()[0].trim_end(), "row41");
+    assert_eq!(vied.screen()[21].trim_end(), "row62");
     vied.type_keys("G")?;
     vied.wait_for("row100")?;
     assert_eq!(vied.screen()[21].trim_end(), "row100");
@@ -330,5 +359,355 @@ fn missing_files_open_as_new() -> Result<(), Box<dyn Error>> {
     vied.type_keys(":q\r")?;
     assert_eq!(vied.wait_exit()?, 0);
     assert!(!Path::new(&path).exists());
+    Ok(())
+}
+
+#[test]
+fn wq_writes_the_file_keeping_its_mode_and_quits() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = home_with_file("w.txt", "one\ntwo\n")?;
+    let dir = home.path().to_path_buf();
+    let path = dir.join("w.txt");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+    let mut vied = Vied::start(home, &["w.txt"], false)?;
+    vied.wait_for("w.txt\" 2L, 8B")?;
+    // Esc goes alone: followed at once by `:`, the terminal would read Alt-`:`.
+    vied.type_keys("xAz\x1b")?;
+    vied.wait_for("1,3")?;
+    vied.type_keys(":w\r")?;
+    vied.wait_for("w.txt\" 2L, 8B written")?;
+    assert_eq!(std::fs::read_to_string(&path)?, "nez\ntwo\n");
+    vied.type_keys("dd:wq\r")?;
+    assert_eq!(vied.wait_exit()?, 0);
+    assert_eq!(std::fs::read_to_string(&path)?, "two\n");
+    assert_eq!(
+        std::fs::metadata(&path)?.permissions().mode() & 0o777,
+        0o640
+    );
+    // The safe write left no temporary file behind.
+    let names: Vec<String> = std::fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("vied-"))
+        .collect();
+    assert!(names.is_empty(), "left behind: {names:?}");
+    Ok(())
+}
+
+#[test]
+fn read_only_mode_needs_a_bang_to_write() -> Result<(), Box<dyn Error>> {
+    let home = home_with_file("r.txt", "abc\n")?;
+    let path = home.path().join("r.txt");
+    let mut vied = Vied::start(home, &["-R", "r.txt"], false)?;
+    vied.wait_for("r.txt\" [readonly] 1L, 4B")?;
+    vied.type_keys("x")?;
+    vied.wait_for("W10: Warning: Changing a readonly file")?;
+    vied.type_keys(":w\r")?;
+    vied.wait_for("E45: 'readonly' option is set (add ! to override)")?;
+    assert_eq!(std::fs::read_to_string(&path)?, "abc\n");
+    vied.type_keys(":w!\r")?;
+    vied.wait_for("1L, 3B written")?;
+    assert_eq!(std::fs::read_to_string(&path)?, "bc\n");
+    vied.type_keys(":q\r")?;
+    assert_eq!(vied.wait_exit()?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_file_changed_by_another_program_is_read_again() -> Result<(), Box<dyn Error>> {
+    let home = home_with_file("c.txt", "before\n")?;
+    let path = home.path().join("c.txt");
+    let mut vied = Vied::start(home, &["c.txt"], false)?;
+    vied.wait_for("c.txt\" 1L, 7B")?;
+    // Replaced the way many programs save: a new file renamed over the old one. The watcher
+    // notices without any key or focus event, and 'autoread' reloads the unmodified buffer.
+    let temporary = path.with_extension("new");
+    std::fs::write(&temporary, "after the change\n")?;
+    std::fs::rename(&temporary, &path)?;
+    vied.wait_for("after the change")?;
+    // A change to a modified buffer asks first.
+    vied.type_keys("x")?;
+    std::fs::write(&path, "third version\n")?;
+    vied.wait_for("W12: Warning: File")?;
+    vied.wait_for("[O]K, (L)oad File:")?;
+    vied.type_keys("l")?;
+    vied.wait_for("third version")?;
+    vied.type_keys(":q\r")?;
+    assert_eq!(vied.wait_exit()?, 0);
+    Ok(())
+}
+
+/// The recovery directories of a test's home: files under the system's temporary directory
+/// are on the skip list, so theirs are in the runtime directory.
+fn recovery_dirs(home: &Path) -> Vec<std::path::PathBuf> {
+    ["state/vied/recovery", "runtime/vied/recovery"]
+        .iter()
+        .flat_map(|root| std::fs::read_dir(home.join(root)).into_iter().flatten())
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect()
+}
+
+/// The text the recovery data in `home` holds: its snapshot with the journal replayed, and
+/// what the snapshot alone holds.
+fn recovered_text(home: &Path) -> Option<(String, String)> {
+    use vied::persist::{format, store};
+    let dir = recovery_dirs(home).into_iter().next()?;
+    let snapshot = store::read(&dir.join(store::SNAPSHOT)).ok()?;
+    let (header, text) = format::read_snapshot(&snapshot).ok()?;
+    let journal = store::read(&dir.join(store::JOURNAL)).unwrap_or_default();
+    let replayed = format::replay(text.clone(), header.seq, &journal);
+    Some((replayed.text.contents(), text.contents()))
+}
+
+/// Waits until the recovery data in `home` holds `expected`.
+fn wait_for_journal(home: &Path, expected: &str) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        if recovered_text(home).is_some_and(|(text, _)| text == expected) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!(
+        "the journal never held {expected:?}: {:?}",
+        recovered_text(home)
+    )
+    .into())
+}
+
+/// The buffer text [`type_edits`] makes; the file's final newline is not part of it.
+const EDITED: &str = "onetwo\nthree\nfour";
+
+/// Types three edits into a file holding "one\n". Esc goes alone, and the test waits for
+/// Normal mode's cursor position after it, because Esc followed by a key in the same read is
+/// decoded as Alt and that key.
+fn type_edits(vied: &mut Vied) -> Result<(), Box<dyn Error>> {
+    for (keys, shown, cursor) in [
+        ("Atwo", "onetwo", "1,6"),
+        ("othree", "three", "2,5"),
+        ("ofour", "four", "3,4"),
+    ] {
+        vied.type_keys(keys)?;
+        vied.wait_for(shown)?;
+        vied.type_keys("\x1b")?;
+        vied.wait_for(cursor)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn kill_9_loses_no_journaled_edit() -> Result<(), Box<dyn Error>> {
+    // The M1 exit criterion: the journal recovers all edits after `kill -9` (design §25).
+    let home = home_with_file("k.txt", "one\n")?;
+    let dir = home.path().to_path_buf();
+    let path = dir.join("k.txt");
+    let mut vied = Vied::start(home, &["k.txt"], false)?;
+    vied.wait_for("k.txt\" 1L, 4B")?;
+    type_edits(&mut vied)?;
+    wait_for_journal(&dir, EDITED)?;
+    vied.signal("KILL")?;
+    let home = vied.into_home()?;
+    assert_eq!(std::fs::read_to_string(&path)?, "one\n");
+
+    // `vied -r` lists the data; the lock died with the process, so it is not in use.
+    let listing = std::process::Command::new(env!("CARGO_BIN_EXE_vied"))
+        .arg("-r")
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .env("XDG_CACHE_HOME", home.path().join("cache"))
+        .env("XDG_RUNTIME_DIR", home.path().join("runtime"))
+        .output()?;
+    let stdout = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing.status.success(), "{stdout}");
+    assert!(stdout.contains("Recovery data found:"), "{stdout}");
+    assert!(stdout.contains("k.txt\n"), "{stdout}");
+    assert!(!stdout.contains("in use"), "{stdout}");
+
+    // `vied -r FILE` recovers without asking.
+    let mut vied = Vied::start(home, &["-r", "k.txt"], false)?;
+    vied.wait_for("Recovery completed")?;
+    vied.wait_for("four")?;
+    vied.type_keys(":wq\r")?;
+    assert_eq!(vied.wait_exit()?, 0);
+    assert_eq!(std::fs::read_to_string(&path)?, format!("{EDITED}\n"));
+    assert!(recovered_text(&dir).is_none(), "saving removed the data");
+    Ok(())
+}
+
+/// Sends `signal` while three edits are journaled, checks that the snapshot alone holds them,
+/// then restarts and answers the recovery question with `answer`.
+fn final_snapshot_on(signal: &str, answer: &str) -> Result<(String, Vied), Box<dyn Error>> {
+    let home = home_with_file("s.txt", "one\n")?;
+    let dir = home.path().to_path_buf();
+    let mut vied = Vied::start(home, &["s.txt"], false)?;
+    vied.wait_for("s.txt\" 1L, 4B")?;
+    type_edits(&mut vied)?;
+    wait_for_journal(&dir, EDITED)?;
+    vied.signal(signal)?;
+    let home = vied.into_home()?;
+    let (replayed, snapshot) = recovered_text(&dir).ok_or("no recovery data")?;
+    assert_eq!(replayed, EDITED);
+    assert_eq!(snapshot, EDITED, "the final snapshot holds every edit");
+
+    let mut vied = Vied::start(home, &["s.txt"], false)?;
+    vied.wait_for("E325: ATTENTION")?;
+    vied.wait_for("It holds every edit.")?;
+    vied.wait_for("[O]pen without recovering, (R)ecover, (D)elete it:")?;
+    vied.type_keys(answer)?;
+    Ok((dir.join("s.txt").display().to_string(), vied))
+}
+
+#[test]
+fn sigterm_writes_a_final_snapshot_that_can_be_recovered() -> Result<(), Box<dyn Error>> {
+    let (path, mut vied) = final_snapshot_on("TERM", "r")?;
+    vied.wait_for("Recovery completed")?;
+    vied.wait_for("four")?;
+    vied.type_keys(":wq\r")?;
+    assert_eq!(vied.wait_exit()?, 0);
+    assert_eq!(std::fs::read_to_string(path)?, format!("{EDITED}\n"));
+    Ok(())
+}
+
+#[test]
+fn sighup_writes_a_final_snapshot_that_can_be_deleted() -> Result<(), Box<dyn Error>> {
+    let (path, mut vied) = final_snapshot_on("HUP", "d")?;
+    vied.wait_for("Recovery data deleted")?;
+    let home = std::path::PathBuf::from(&path)
+        .parent()
+        .ok_or("no directory")?
+        .to_path_buf();
+    let deadline = Instant::now() + TIMEOUT;
+    while recovered_text(&home).is_some() {
+        if Instant::now() > deadline {
+            return Err("the recovery data was not deleted".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    vied.type_keys(":q\r")?;
+    assert_eq!(vied.wait_exit()?, 0);
+    assert_eq!(std::fs::read_to_string(path)?, "one\n");
+    Ok(())
+}
+
+/// Lines of about 55 bytes, with a final line break.
+fn numbered_lines(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("{i:>7}: the quick brown fox jumps over the lazy dog\n"))
+        .collect()
+}
+
+/// The resident memory of a process in KiB, where the system reports it (Linux).
+fn resident_kib(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+impl Vied {
+    fn output_len(&self) -> usize {
+        self.output.lock().map(|o| o.len()).unwrap_or_default()
+    }
+
+    /// Waits for `needle` like [`Vied::wait_for`], polling every millisecond.
+    fn wait_for_closely(&self, needle: &str) -> Result<Duration, Box<dyn Error>> {
+        let started = Instant::now();
+        while started.elapsed() < TIMEOUT {
+            if self.screen().iter().any(|row| row.contains(needle)) {
+                return Ok(started.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(format!("timed out waiting for {needle:?}").into())
+    }
+
+    /// Types `key` and returns how long the first output after it took: the next frame, since
+    /// vied draws only when something changed.
+    fn time_frame(&mut self, key: &str) -> Result<Duration, Box<dyn Error>> {
+        let before = self.output_len();
+        let started = Instant::now();
+        self.type_keys(key)?;
+        while self.output_len() == before {
+            if started.elapsed() > TIMEOUT {
+                return Err("no frame".into());
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        Ok(started.elapsed())
+    }
+}
+
+fn percentile(sorted: &[Duration], p: usize) -> Duration {
+    let index = (sorted.len() * p / 100).min(sorted.len().saturating_sub(1));
+    sorted.get(index).copied().unwrap_or_default()
+}
+
+#[test]
+#[ignore = "a measurement, not a check (plan M1.13): run with --ignored --nocapture"]
+fn measure_startup_latency_and_memory() -> Result<(), Box<dyn Error>> {
+    // NFR-2: the first frame for a 10,000-line file, from spawning the process.
+    let home = home_with_file("small.txt", &numbered_lines(10_000))?;
+    let started = Instant::now();
+    let mut vied = Vied::start(home, &["small.txt"], false)?;
+    vied.wait_for_closely("10000L")?;
+    let startup = started.elapsed();
+    let pid = vied.child.process_id().ok_or("no process id")?;
+    let small_rss = resident_kib(pid);
+    vied.type_keys(":q\r")?;
+    let _ = vied.wait_exit()?;
+
+    // NFR-3: a 100 MiB file, until its text is shown.
+    let line = "the quick brown fox jumps over the lazy dog, again and again\n";
+    let lines = 100 * 1024 * 1024 / line.len();
+    let home = home_with_file("huge.txt", &line.repeat(lines))?;
+    let started = Instant::now();
+    let mut vied = Vied::start(home, &["huge.txt"], false)?;
+    vied.wait_for_closely(&format!("{lines}L"))?;
+    let huge_open = started.elapsed();
+    let pid = vied.child.process_id().ok_or("no process id")?;
+    let huge_rss = resident_kib(pid);
+    vied.type_keys(":q\r")?;
+    let _ = vied.wait_exit()?;
+
+    // NFR-1: keystroke to frame on a 1,000,000-line file. Keys are 25 ms apart, so that the
+    // 16 ms frame interval never holds a frame back.
+    let home = home_with_file("large.txt", &numbered_lines(1_000_000))?;
+    let mut vied = Vied::start(home, &["large.txt"], false)?;
+    vied.wait_for_closely("1000000L")?;
+    let pid = vied.child.process_id().ok_or("no process id")?;
+    let mut samples = Vec::new();
+    for i in 0..400 {
+        let key = match i % 4 {
+            0 | 1 => "j",
+            2 => "x",
+            _ => "u",
+        };
+        samples.push(vied.time_frame(key)?);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let large_rss = resident_kib(pid);
+    vied.type_keys(":q!\r")?;
+    let _ = vied.wait_exit()?;
+    samples.sort();
+
+    let kib =
+        |rss: Option<u64>| rss.map_or_else(|| "n/a".to_string(), |k| format!("{} MiB", k / 1024));
+    println!("startup, 10,000 lines (NFR-2, < 100 ms): {startup:.1?}");
+    println!("open, 100 MiB (NFR-3, < 2 s): {huge_open:.1?}");
+    println!(
+        "keystroke to frame, 1,000,000 lines (NFR-1, p99 < 16 ms): median {:.2?}, p95 {:.2?}, \
+         p99 {:.2?}, max {:.2?}",
+        percentile(&samples, 50),
+        percentile(&samples, 95),
+        percentile(&samples, 99),
+        samples.last().copied().unwrap_or_default()
+    );
+    println!(
+        "resident memory (NFR-4): 10,000 lines {}, 1,000,000 lines {}, 100 MiB {}",
+        kib(small_rss),
+        kib(large_rss),
+        kib(huge_rss)
+    );
     Ok(())
 }

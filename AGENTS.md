@@ -100,11 +100,13 @@ shortcoming.
 
 ### 2.4 Project status
 
-The project is at an early stage. Milestone M0 (foundations) of the
-[implementation plan](plans/implementation_plan_2026-12-16.md) is done: the library and a thin
-binary; the core's text, option, key, and editing foundations; the environment abstraction and
-file loading; configuration; the terminal UI; and the event loop. Most of the features above
-are planned rather than implemented. The core technology stack is decided (see
+The project is at an early stage. Milestones M0 (foundations) and M1 (core editing) of the
+[implementation plan](plans/implementation_plan_2026-12-16.md) are done: the library and a thin
+binary; the environment abstraction, file loading, and configuration; the terminal UI and the
+event loop; and a single-window editor with Vim's modes, operator/motion grammar, registers
+(with the system clipboard), macros, marks, an undo tree, safe saves in any supported encoding,
+external-change detection, and crash recovery. Most of the features above are planned rather
+than implemented. The core technology stack is decided (see
 [§8.3](#83-core-technology-stack)); the remaining crates are added to `Cargo.toml` when the
 first code that needs them is written.
 Consequences for agents:
@@ -126,7 +128,9 @@ Consequences for agents:
 | [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) | Crate manifest and locked dependency graph (edition 2024). `Cargo.lock` is committed. |
 | [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
 | [`src/`](src/) | The library ([`src/lib.rs`](src/lib.rs), one module per subsystem) and the thin binary ([`src/main.rs`](src/main.rs)). Rendering snapshots live in [`src/ui/snapshots/`](src/ui/snapshots/). |
-| [`tests/`](tests/) | Integration tests: layer rules, environment conformance, release-mode contracts, the binary's command-line output, and end-to-end tests in a pseudo-terminal. |
+| [`tests/`](tests/) | Integration tests: layer rules, environment conformance, release-mode contracts, the binary's command-line output, editing cases checked against Vim ([`tests/editing/`](tests/editing/)), file-change scenarios, and end-to-end tests in a pseudo-terminal. |
+| [`proptest-regressions/`](proptest-regressions/) | Inputs that once failed a property test; `proptest` runs them again before new cases. Committed. |
+| [`benches/`](benches/) | Benchmarks (`divan`): the performance baseline in [`benches/baseline.rs`](benches/baseline.rs). |
 | [`.devcontainer/`](.devcontainer/) | Development container: its definition (`devcontainer.json`), image (`Containerfile`), and configuration for Podman inside it (`containers.conf`). |
 | [`git-hooks/`](git-hooks/) | Version-controlled git hooks and the script that installs them. |
 | [`designs/`](designs/) | Design documents, named `<topic>_<YYYY-MM-DD>.md`. The current architecture is in [`initial_design_2026-12-13.md`](designs/initial_design_2026-12-13.md). |
@@ -142,11 +146,12 @@ The layout follows `rust-instructions.md` and design §24.1:
 - `src/main.rs`: a thin binary that parses arguments, starts the runtime, and calls
   `vied::app::run`, which sets up and restores the terminal.
 - `src/<module>/mod.rs`: one module per subsystem (see [§8](#8-architecture-principles)):
-  `core/` (pure editor logic), `ui/`, `env/`, `files/`, `config/`, and `app/`. Modules are
-  created when first needed.
+  `core/` (pure editor logic), `ui/`, `env/`, `files/`, `config/`, `clipboard/`, `persist/`,
+  and `app/`.
+  Modules are created when first needed.
 - `src/testing/`: test fakes and shared test suites (see [§13](#13-testing)).
 - `tests/`: integration tests with descriptive file names.
-- `examples/` and `benches/`: added as needed.
+- `benches/`: benchmarks (see [§13](#13-testing)); `examples/`: added as needed.
 
 Update the table above whenever a top-level file or directory is added.
 
@@ -164,8 +169,9 @@ Update the table above whenever a top-level file or directory is added.
   `dev.containers.dockerPath` to `podman`).
 - The devcontainer image ([`.devcontainer/Containerfile`](.devcontainer/Containerfile)) also
   provides the programs that integration tests and manual checks use: Podman, an OpenSSH
-  server, rust-analyzer, clangd, gopls with Go, Node.js with the Dev Containers CLI, and
-  Zellij. Downloaded tools are pinned by version and SHA-256 hash; update both together.
+  server, Vim (for the differential editing tests), rust-analyzer, clangd, gopls with Go,
+  Node.js with the Dev Containers CLI, and Zellij. Downloaded tools are pinned by version and
+  SHA-256 hash; update both together.
 - The devcontainer runs privileged so that Podman can run containers inside it. Their images
   and containers live in the `vied-podman-storage` volume. A privileged container is not an
   isolation boundary: code run inside it (builds, tests, language servers, agents) has about
@@ -490,9 +496,9 @@ contract-guarded public interface. Create them as they are needed, not in advanc
   `src/core/` uses `tokio`, `ratatui`, `crossterm`, `std::fs`, `std::process`, `std::net`,
   `std::env`, `std::time::Instant`, `std::time::SystemTime`, `crate::ui`, `crate::app`, or a
   service module; if `src/ui/` uses a service module or `crate::app`; or if a service module
-  (`env`, `files`, `config`, `testing`) uses `crate::ui`, `crate::app`, `ratatui`, or
-  `crossterm`. The core reads time only through `core::clock::Clock`. Plain data that both
-  layers need, such as `EnvId`, `EnvPath`, and `Location`, lives in the core
+  (`env`, `files`, `config`, `clipboard`, `persist`, `testing`) uses `crate::ui`, `crate::app`,
+  `ratatui`, or `crossterm`. The core reads time only through `core::clock::Clock`. Plain
+  data that both layers need, such as `EnvId`, `EnvPath`, and `Location`, lives in the core
   (`core::location`).
 
 ### 8.3 Core technology stack
@@ -572,6 +578,10 @@ when the decision was made; use the version in `Cargo.lock` once the crate is ad
 - Make operations that can be interrupted by the user (search, LSP requests, AI responses)
   cancellable and cancellation-safe.
 - Put timeouts (`tokio::time::timeout`) on all network and inter-process requests.
+- A service whose every call blocks and whose requests must stay in order (the system
+  clipboard, the crash-recovery journal writer) runs on a named `std::thread` of its own. It
+  takes requests from a bounded `std::sync::mpsc::sync_channel` (the loop uses `try_send`) and
+  replies on the loop's tokio channel with `blocking_send`. It never runs inside the runtime.
 - Keep CPU-bound data parallelism off the async executor threads (`spawn_blocking`, or
   `rayon` if it is approved as a dependency).
 
@@ -779,13 +789,28 @@ AI providers. Treat every boundary as hostile.
   or `expect`) and use only the library's own dependencies; helpers that need a
   dev-dependency go in `tests/support/`. Integration tests that use them declare
   `required-features = ["test-util"]` in `Cargo.toml`.
+- **Editing cases.** [`tests/editing.rs`](tests/editing.rs) runs the table-driven cases in
+  [`tests/editing/`](tests/editing/) in vied's core and, where `vim` is installed, in Vim,
+  which must agree unless `tests/editing/vim_deviations.toml` lists the case. Cases that Vim
+  cannot run (`vim = false`) say why in a comment. Without `vim`, local runs skip the
+  comparison with a notice; CI fails instead. Behavior checked against interactive Vim by
+  hand, where `vim -es` differs, gets a comment naming the Vim version.
 - **Environment conformance.** Every `Environment` implementation passes the shared suite in
   `src/testing/conformance.rs`, run by [`tests/env_conformance.rs`](tests/env_conformance.rs).
+  For writes, `MemoryEnv::fail_write_at` injects a failure at each step of a safe write; the
+  original file must survive with no temporary file left.
+- **File scenarios.** [`tests/file_changes.rs`](tests/file_changes.rs) runs the editor core
+  with the real file service over `MemoryEnv`: writes, reloads, and changes made by others.
 - **End-to-end tests** in [`tests/pty.rs`](tests/pty.rs) run the real binary in a
   pseudo-terminal (`portable-pty`) with a temporary home and XDG directories. They check what
   is on screen through the harness's screen model, because ratatui writes only the cells that
   change. Test-only hooks in the binary, such as `:DebugPanic`, exist only with the `test-util`
-  feature and run only when `VIED_TEST_HOOKS=1` is set.
+  feature and run only when `VIED_TEST_HOOKS=1` is set. The harness also sets
+  `XDG_RUNTIME_DIR`, because test files under the system's temporary directory are on the
+  persistence skip list. Crash-recovery tests kill vied (SIGKILL, SIGTERM, SIGHUP), restart it
+  on the same home, and recover; they wait for the recovery data by replaying it with
+  `vied::persist::format`. Esc goes to the terminal alone, because Esc followed by a key in the
+  same read is decoded as Alt and that key.
 - **No process-global state in tests.** Code reads environment variables through an injected
   lookup (`app::paths::EnvLookup`), so tests never call `std::env::set_var`, which is `unsafe`
   in edition 2024. The core reads time through `core::clock::Clock`; tests use
@@ -801,6 +826,13 @@ AI providers. Treat every boundary as hostile.
 - **Async tests** use `#[tokio::test]`. Tests involving timeouts or delays use paused time
   (`#[tokio::test(start_paused = true)]`, which requires the `test-util` feature in
   `[dev-dependencies]`) instead of real sleeps.
+- **Benchmarks** live in [`benches/`](benches/) and use `divan` (`harness = false` in
+  `Cargo.toml`); run them with `cargo bench --locked --bench baseline`. `cargo test
+  --all-targets` runs each benchmark once as a test. Like integration-test helpers, they
+  follow the production rules (no `unwrap` or `expect`). Startup time, keystroke-to-frame
+  latency, and resident memory are measured through the pseudo-terminal by an ignored test,
+  `measure_startup_latency_and_memory` in [`tests/pty.rs`](tests/pty.rs); run it in release
+  mode with `--ignored --nocapture`. The baseline is recorded in the implementation plan.
 - **Regex tests** cover pathological patterns, and check that hitting the backtrack limit
   produces an error rather than a hang.
 - **Test names describe behavior**, for example `dw_at_end_of_line_deletes_to_newline`.
@@ -884,8 +916,9 @@ Notes:
   output. Do not silence it.
 - The `pre-commit` hook runs the same checks; passing them locally keeps commits from being
   rejected.
-- CI also runs on macOS, fails if a second copy of `crossterm` appears, and builds in release
-  mode, where it runs `cargo test --release --locked --test release_contracts`.
+- CI also runs on macOS, installs Vim for the differential editing tests, fails if a second
+  copy of `crossterm` appears, and builds in release mode, where it runs
+  `cargo test --release --locked --test release_contracts`.
 
 ---
 

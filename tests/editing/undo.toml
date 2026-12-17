@@ -1,0 +1,142 @@
+# Undo and redo (plan M1.2, M1.6; :help undo.txt).
+
+[[case]]
+name = "u_undoes_the_last_change"
+help = "u"
+before = "a|bc"
+keys = "xu"
+after = "a|bc"
+
+[[case]]
+name = "u_with_a_count"
+help = "u"
+before = "|abcd"
+keys = "xxx2u"
+after = "|bcd"
+
+[[case]]
+name = "ctrl_r_redoes"
+help = "CTRL-R"
+before = "|abcd"
+keys = "xxuu<C-r>"
+after = "|bcd"
+
+[[case]]
+name = "undo_an_insert_as_one_change"
+help = "undo-blocks"
+before = "|x"
+keys = "iab<CR>cd<Esc>u"
+after = "|x"
+
+[[case]]
+name = "undo_puts_the_cursor_on_the_changed_line"
+help = "undo"
+before = "a\nb\n|c"
+keys = "ggddGu"
+after = "|a\nb\nc"
+
+[[case]]
+name = "undo_a_line_delete_goes_to_the_restored_line"
+help = "undo"
+before = "a\n  |b\nc"
+keys = "ddu"
+after = "a\n  |b\nc"
+
+[[case]]
+name = "ctrl_g_u_splits_the_undo"
+help = "i_CTRL-G_u"
+before = "|"
+keys = "iab<C-g>ucd<Esc>u"
+after = "a|b"
+
+[[case]]
+name = "arrow_keys_split_the_undo"
+help = "ins-special-special"
+before = "|"
+keys = "iab<Left>cd<Esc>u"
+after = "a|b"
+
+[[case]]
+name = "undo_after_redo_stays_consistent"
+help = "redo"
+before = "|abc"
+keys = "xx2u<C-r><C-r>u"
+after = "|bc"
+
+[[case]]
+name = "big_u_undoes_the_line"
+help = "U"
+before = "|abc\nd"
+keys = "xxU"
+after = "|abc\nd"
+
+[[case]]
+name = "big_u_twice_redoes"
+help = "U"
+before = "|abc"
+keys = "xxUU"
+after = "|c"
+
+[[case]]
+name = "big_u_is_undoable"
+help = "U"
+before = "|abc"
+keys = "xxUu"
+after = "|c"
+
+[[case]]
+name = "g_minus_at_the_oldest_state_stays"
+help = "g-"
+before = "|abc"
+keys = "xxuug-"
+after = "|abc"
+
+[[case]]
+name = "g_minus_crosses_undo_branches"
+help = "undo-branches"
+before = "|abc"
+keys = "xulxxg-g-"
+after = "|bc"
+
+[[case]]
+name = "g_plus_returns_along_the_branches"
+help = "undo-branches"
+before = "|abc"
+keys = "xulxxg-g-g+"
+after = "a|c"
+
+[[case]]
+name = "undo_after_a_macro_undoes_all_of_it"
+help = "undo-blocks"
+before = "|abcdef"
+keys = "qaxxq@au"
+after = "|cdef"
+
+[[case]]
+name = "undo_after_dot_undoes_the_whole_repeat"
+help = "undo-blocks"
+before = "|x"
+keys = "Aabc<Esc>.u"
+after = "xab|c"
+
+[[case]]
+name = "ctrl_o_splits_the_undo_of_an_insert"
+help = "i_CTRL-O"
+before = "|x"
+keys = "iab<C-o>lcd<Esc>u"
+after = "ab|x"
+
+[[case]]
+name = "undo_of_a_change_in_the_middle_puts_the_cursor_there"
+help = "undo"
+before = "|abc def"
+keys = "wdw0u"
+after = "abc |def"
+
+[[case]]
+name = "undo_at_the_oldest_change_fails"
+help = "u"
+before = "a|b"
+keys = "u"
+after = "a|b"
+message = "Already at oldest change"

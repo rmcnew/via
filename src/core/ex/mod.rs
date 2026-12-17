@@ -3,7 +3,8 @@
 //! A command line is parsed into a name, a `!`, and arguments, and the name is looked up in a
 //! registry of [`CommandSpec`]s with Vim's abbreviation rules (`:q`, `:qu`, `:quit`). Handlers
 //! turn a parsed command into an [`ExAction`] that the editor carries out, so this module stays
-//! free of editor state. Ranges and the rest of the grammar arrive in M2.1.
+//! free of editor state. Ranges and the rest of the grammar arrive in M2.1, and `++opt` and
+//! `+cmd` arguments in M2.6.
 
 /// A command line split into its parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +18,7 @@ pub struct ExCommand<'a> {
 }
 
 /// What an ex command asks the editor to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExAction {
     /// Do nothing (an empty command line).
     Nothing,
@@ -30,6 +31,37 @@ pub enum ExAction {
     QuitAll {
         /// `:qall!`: discard changes.
         force: bool,
+    },
+    /// Write the buffer (`:write`).
+    Write {
+        /// `:write!`: write even if the file is read-only, changed, or exists.
+        force: bool,
+        /// The file to write, if not the buffer's own.
+        file: Option<String>,
+    },
+    /// Write the buffer, then quit (`:wq`, and `:xit` and `:exit`, which write only a
+    /// modified buffer).
+    WriteQuit {
+        /// Write and quit even when that would otherwise fail.
+        force: bool,
+        /// The file to write, if not the buffer's own.
+        file: Option<String>,
+        /// `:xit`: write only if the buffer is modified.
+        only_if_modified: bool,
+    },
+    /// Edit a file, or the buffer's file again (`:edit`).
+    Edit {
+        /// `:edit!`: discard changes.
+        force: bool,
+        /// The file to edit; `None` for the buffer's own.
+        file: Option<String>,
+    },
+    /// Recover a file from its recovery data (`:recover`).
+    Recover {
+        /// `:recover!`: discard changes to the buffer.
+        force: bool,
+        /// The file to recover; `None` for the buffer's own.
+        file: Option<String>,
     },
     /// Panic on purpose, to test crash handling. Exists only with the `test-util` feature and
     /// works only when test hooks are enabled.
@@ -53,6 +85,15 @@ pub enum ExError {
     TrailingCharacters {
         /// The unexpected text.
         args: String,
+    },
+    /// More than one file name was given.
+    #[error("E172: Only one file name allowed")]
+    OnlyOneFileName,
+    /// A form of the command that a later version supports.
+    #[error("vied: {form} is not supported yet")]
+    NotSupported {
+        /// What was typed.
+        form: String,
     },
 }
 
@@ -107,6 +148,79 @@ fn quit_all(command: &ExCommand<'_>) -> Result<ExAction, ExError> {
     })
 }
 
+/// Parses a file-name argument: one name, in which `\ ` stands for a space (`:help
+/// cmdline-special`).
+fn file_arg(command: &ExCommand<'_>) -> Result<Option<String>, ExError> {
+    let args = command.args;
+    if args.is_empty() {
+        return Ok(None);
+    }
+    if args.starts_with("++") || args.starts_with('+') || args.starts_with('!') {
+        return Err(ExError::NotSupported {
+            form: format!(":{} {args}", command.name),
+        });
+    }
+    if args.starts_with(">>") {
+        return Err(ExError::NotSupported {
+            form: format!(":{} >>", command.name),
+        });
+    }
+    let mut name = String::with_capacity(args.len());
+    let mut chars = args.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(next) if next.is_whitespace() || next == '\\' => name.push(next),
+                Some(next) => {
+                    name.push('\\');
+                    name.push(next);
+                }
+                None => name.push('\\'),
+            },
+            c if c.is_whitespace() => return Err(ExError::OnlyOneFileName),
+            c => name.push(c),
+        }
+    }
+    Ok(Some(name))
+}
+
+fn write(command: &ExCommand<'_>) -> Result<ExAction, ExError> {
+    Ok(ExAction::Write {
+        force: command.bang,
+        file: file_arg(command)?,
+    })
+}
+
+fn write_quit(command: &ExCommand<'_>) -> Result<ExAction, ExError> {
+    Ok(ExAction::WriteQuit {
+        force: command.bang,
+        file: file_arg(command)?,
+        only_if_modified: false,
+    })
+}
+
+fn xit(command: &ExCommand<'_>) -> Result<ExAction, ExError> {
+    Ok(ExAction::WriteQuit {
+        force: command.bang,
+        file: file_arg(command)?,
+        only_if_modified: true,
+    })
+}
+
+fn edit(command: &ExCommand<'_>) -> Result<ExAction, ExError> {
+    Ok(ExAction::Edit {
+        force: command.bang,
+        file: file_arg(command)?,
+    })
+}
+
+fn recover(command: &ExCommand<'_>) -> Result<ExAction, ExError> {
+    Ok(ExAction::Recover {
+        force: command.bang,
+        file: file_arg(command)?,
+    })
+}
+
 #[cfg(feature = "test-util")]
 fn debug_panic(command: &ExCommand<'_>) -> Result<ExAction, ExError> {
     no_args(command)?;
@@ -115,6 +229,18 @@ fn debug_panic(command: &ExCommand<'_>) -> Result<ExAction, ExError> {
 
 /// The commands vied knows, in lookup order (Vim resolves ambiguous abbreviations by order).
 const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "edit",
+        min_abbrev: 1,
+        accepts_bang: true,
+        handler: edit,
+    },
+    CommandSpec {
+        name: "exit",
+        min_abbrev: 3,
+        accepts_bang: true,
+        handler: xit,
+    },
     CommandSpec {
         name: "quit",
         min_abbrev: 1,
@@ -132,6 +258,30 @@ const COMMANDS: &[CommandSpec] = &[
         min_abbrev: 5,
         accepts_bang: true,
         handler: quit_all,
+    },
+    CommandSpec {
+        name: "recover",
+        min_abbrev: 3,
+        accepts_bang: true,
+        handler: recover,
+    },
+    CommandSpec {
+        name: "write",
+        min_abbrev: 1,
+        accepts_bang: true,
+        handler: write,
+    },
+    CommandSpec {
+        name: "wq",
+        min_abbrev: 2,
+        accepts_bang: true,
+        handler: write_quit,
+    },
+    CommandSpec {
+        name: "xit",
+        min_abbrev: 1,
+        accepts_bang: true,
+        handler: xit,
     },
     #[cfg(feature = "test-util")]
     CommandSpec {
@@ -239,6 +389,67 @@ mod tests {
         for name in ["qa", "qal", "qall", "quita", "quitall"] {
             assert_eq!(run(name), Ok(ExAction::QuitAll { force: false }), "{name}");
         }
+    }
+
+    #[test]
+    fn write_and_edit_take_one_file_name() {
+        let write = |force, file: Option<&str>| ExAction::Write {
+            force,
+            file: file.map(str::to_string),
+        };
+        for name in ["w", "wr", "wri", "writ", "write"] {
+            assert_eq!(run(name), Ok(write(false, None)), "{name}");
+        }
+        assert_eq!(run("w!"), Ok(write(true, None)));
+        assert_eq!(run("w a.txt"), Ok(write(false, Some("a.txt"))));
+        assert_eq!(run("w! my\\ file"), Ok(write(true, Some("my file"))));
+        assert_eq!(run("w a b"), Err(ExError::OnlyOneFileName));
+        assert!(matches!(run("w !sort"), Err(ExError::NotSupported { .. })));
+        assert!(matches!(run("w >> log"), Err(ExError::NotSupported { .. })));
+        assert!(matches!(
+            run("e ++enc=latin1 f"),
+            Err(ExError::NotSupported { .. })
+        ));
+        assert_eq!(
+            run("wq"),
+            Ok(ExAction::WriteQuit {
+                force: false,
+                file: None,
+                only_if_modified: false
+            })
+        );
+        for name in ["x", "xi", "xit", "exi", "exit"] {
+            assert_eq!(
+                run(name),
+                Ok(ExAction::WriteQuit {
+                    force: false,
+                    file: None,
+                    only_if_modified: true
+                }),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            run("rec! f.txt"),
+            Ok(ExAction::Recover {
+                force: true,
+                file: Some("f.txt".into())
+            })
+        );
+        assert_eq!(
+            run("e! other.txt"),
+            Ok(ExAction::Edit {
+                force: true,
+                file: Some("other.txt".into())
+            })
+        );
+        assert_eq!(
+            run("ed"),
+            Ok(ExAction::Edit {
+                force: false,
+                file: None
+            })
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Modules that belong to the services layer (design §4.2).
-const SERVICE_MODULES: &[&str] = &["env", "files", "config", "testing"];
+const SERVICE_MODULES: &[&str] = &["env", "files", "config", "clipboard", "persist", "testing"];
 
 /// One layer rule: files under `dir` may not use any path that starts with a forbidden prefix.
 struct Rule {
@@ -67,6 +67,8 @@ fn rules() -> Vec<Rule> {
                 "env" => "src/env",
                 "files" => "src/files",
                 "config" => "src/config",
+                "clipboard" => "src/clipboard",
+                "persist" => "src/persist",
                 _ => "src/testing",
             },
             forbidden: service_forbidden.clone(),

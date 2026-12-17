@@ -1,0 +1,1445 @@
+//! The editor: all editor state, and the core's single entry point (design §4.3).
+//!
+//! [`Editor::handle`] takes one [`Event`], updates the state, and returns the [`Effect`]s for
+//! the event loop to carry out. Nothing else mutates editor state.
+//!
+//! The editor is split by concern: `view` scrolls and places the cursor on the screen,
+//! `normal` runs Normal-mode commands, `operator` applies operators, `insert` handles Insert
+//! and Replace modes, `visual` handles Visual mode, `history` undoes and redoes, `repeat` runs
+//! dot repeat, macros, and typeahead, `cmdline` handles the command line, `files` writes and
+//! reads files and asks about changes made by others, and `recovery` journals edits and
+//! offers recovery data.
+
+mod cmdline;
+mod files;
+mod history;
+mod insert;
+mod normal;
+mod operator;
+mod recovery;
+mod repeat;
+mod view;
+mod visual;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use contracts::ensures;
+use slotmap::SlotMap;
+
+use crate::core::buffer::{Buffer, BufferId, LastVisual, LineEnding, LoadState};
+use crate::core::clock::Clock;
+use crate::core::edit::word::Keywords;
+use crate::core::edit::{FindKind, Mode, NormalParser, VisualKind};
+use crate::core::event::{
+    ClipboardSelection, ClipboardText, Effect, Event, ExitStatus, LoadFailure, LoadFailureKind,
+    LoadedFile, ServiceMessage, ShutdownReason, TerminalEvent, TimerId,
+};
+use crate::core::keymap::KeyInput;
+use crate::core::layout::Window;
+use crate::core::location::{EnvPath, Location};
+use crate::core::marks::{MarkMove, map_mark};
+use crate::core::options::{OptionContext, OptionId, OptionStore, OptionValue};
+use crate::core::registers::{
+    ClipboardOption, RegisterName, RegisterValue, Registers, WriteReason,
+};
+use crate::core::text::{
+    Bias, ByteCol, ChangeSet, DisplayCol, Edit, LineIdx, Position, Text, Transaction, byte_col_at,
+    display_col_of, first_non_blank, is_grapheme_boundary, prev_grapheme_boundary,
+};
+
+pub use files::{Prompt, PromptChoice};
+pub use insert::CompletionMenu;
+pub use repeat::{MAX_MACRO_DEPTH, MAX_TYPEAHEAD, decode_keys, encode_keys};
+pub use visual::Selection;
+
+use files::{PendingWrite, PromptPurpose};
+use history::LineUndo;
+use insert::InsertSession;
+use repeat::{Recording, RedoRecord, Typeahead};
+use visual::VisualState;
+
+/// The longest command line, in bytes. Longer input is ignored, so that a stuck key or a
+/// huge paste cannot grow it without limit.
+pub const MAX_COMMAND_LINE: usize = 64 * 1024;
+
+/// The longest the editor runs queued keys (from macros and repeats) before it returns to the
+/// event loop, so that the screen updates and typed keys are read (plan M1.9).
+pub const TYPEAHEAD_SLICE: Duration = Duration::from_millis(8);
+
+/// How long a command waits for the system clipboard before it uses the last text written
+/// (gap G5).
+pub const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// The longest base64 payload sent to the terminal's clipboard with OSC 52; many terminals
+/// and multiplexers drop larger ones (design §6.5).
+pub const OSC52_PAYLOAD_LIMIT: usize = 100_000;
+
+/// Returns the length of the base64 encoding of `len` bytes, as OSC 52 sends it.
+#[must_use]
+pub fn osc52_encoded_len(len: usize) -> usize {
+    len.div_ceil(3).saturating_mul(4)
+}
+
+/// The timer that resumes queued keys after the editor yielded to the event loop.
+const TYPEAHEAD_TIMER: TimerId = TimerId(1);
+
+/// The timer that ends a wait for the system clipboard.
+const CLIPBOARD_TIMER: TimerId = TimerId(2);
+
+/// The message of the well-formedness contract of [`Buffer::apply`].
+const WELL_FORMED: &str = "edits are sorted, disjoint, in bounds, and on character boundaries";
+
+/// The desired column that means "the end of the line" (`$`, Vim's `MAXCOL`).
+pub(crate) const END_OF_LINE: DisplayCol = DisplayCol::new(usize::MAX);
+
+/// What kind of message is shown in the command-line area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKind {
+    /// Information.
+    Info,
+    /// An error (Vim's `ErrorMsg`).
+    Error,
+}
+
+/// A message for the command-line area.
+///
+/// The text may come from outside the program (file names, error causes); the UI shows it
+/// only through its sanitizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    text: String,
+    kind: MessageKind,
+    at: Duration,
+}
+
+impl Message {
+    /// Returns the text.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns the kind.
+    #[must_use]
+    pub fn kind(&self) -> MessageKind {
+        self.kind
+    }
+
+    /// Returns when the message was shown, by the editor's clock.
+    #[must_use]
+    pub fn at(&self) -> Duration {
+        self.at
+    }
+}
+
+/// How the editor may use the system clipboard (design D23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardAccess {
+    /// The clipboard can be read and written.
+    #[default]
+    ReadWrite,
+    /// The clipboard can only be written (OSC 52 inside SSH sessions); `"+` and `"*` read
+    /// the text last written.
+    WriteOnly,
+    /// There is no clipboard; `"+` and `"*` act as ordinary registers.
+    None,
+}
+
+/// Settings fixed when the editor starts.
+#[derive(Debug, Clone)]
+pub struct EditorConfig {
+    /// Global option values, after configuration.
+    pub options: OptionStore,
+    /// The key `<Leader>` stands for.
+    pub leader: KeyInput,
+    /// Whether test-only hooks such as `:DebugPanic` may run.
+    pub test_hooks: bool,
+    /// Terminal width in cells.
+    pub width: u16,
+    /// Terminal height in rows.
+    pub height: u16,
+    /// How the system clipboard may be used.
+    pub clipboard: ClipboardAccess,
+    /// The flag the input task sets when `<C-c>` is pressed, which stops queued keys.
+    pub interrupt: Option<Arc<AtomicBool>>,
+    /// The directory that file names in commands are relative to.
+    pub cwd: Option<EnvPath>,
+    /// The home directory, which `~/` in file names stands for.
+    pub home: Option<EnvPath>,
+    /// Set 'readonly' for every file edited (`vied -R`).
+    pub read_only: bool,
+    /// Set 'binary' for every file edited (`vied -b`).
+    pub binary: bool,
+    /// Recover the first file opened (`vied -r {file}`).
+    pub recover: bool,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            options: OptionStore::default(),
+            leader: KeyInput::char('\\'),
+            test_hooks: false,
+            width: 80,
+            height: 24,
+            clipboard: ClipboardAccess::default(),
+            interrupt: None,
+            cwd: None,
+            home: None,
+            read_only: false,
+            binary: false,
+            recover: false,
+        }
+    }
+}
+
+/// A command waiting for the system clipboard (gap G5).
+#[derive(Debug, Clone)]
+struct ClipboardWait {
+    selection: ClipboardSelection,
+    /// What to run once the text has arrived.
+    resume: repeat::Resume,
+}
+
+/// All editor state.
+#[derive(Debug)]
+pub struct Editor {
+    buffers: SlotMap<BufferId, Buffer>,
+    window: Window,
+    mode: Mode,
+    parser: NormalParser,
+    command_line: String,
+    message: Option<Message>,
+    options: OptionStore,
+    leader: KeyInput,
+    test_hooks: bool,
+    clock: Arc<dyn Clock>,
+    screen_width: u16,
+    screen_height: u16,
+    redraw: bool,
+    exit: Option<ExitStatus>,
+    /// An error is shown and no key has been pressed since; information does not replace it,
+    /// so that errors (such as configuration errors at startup) are seen, as in Vim.
+    error_unseen: bool,
+    /// Counts the messages shown, to tell whether a key showed one.
+    message_serial: u64,
+    /// Effects collected while handling one event.
+    effects: Vec<Effect>,
+    registers: Registers,
+    /// The last `f`, `F`, `t`, or `T` (`:help ;`).
+    last_find: Option<(FindKind, char)>,
+    /// The Visual selection, in Visual mode.
+    visual: Option<VisualState>,
+    /// The Insert or Replace session, in those modes.
+    insert: Option<InsertSession>,
+    /// The last change, for `.`.
+    redo: Option<RedoRecord>,
+    /// The change being recorded for `.`, while its Insert session runs.
+    redo_pending: Option<RedoRecord>,
+    /// `.` is running; nothing is recorded for repeating.
+    repeating: bool,
+    /// The macro being recorded (`q`).
+    recording: Option<Recording>,
+    /// The register executed last, for `@@`.
+    last_executed: Option<RegisterName>,
+    typeahead: Typeahead,
+    interrupt: Option<Arc<AtomicBool>>,
+    clipboard_access: ClipboardAccess,
+    clipboard_wait: Option<ClipboardWait>,
+    /// The clipboard selection read for the command now running, so that it is read once.
+    clipboard_fresh: Option<ClipboardSelection>,
+    /// Service messages that change buffers, deferred while a command waits for the clipboard.
+    deferred: Vec<ServiceMessage>,
+    /// The current command failed (Vim beeps); a running macro stops.
+    failed: bool,
+    /// The state of `U` (`:help U`).
+    line_undo: Option<LineUndo>,
+    /// The previous context mark (`''`, `:help ''`).
+    pcmark: Option<Position>,
+    /// The uppercase marks, with their buffers (`:help file-marks`).
+    file_marks: [Option<(BufferId, Position)>; 26],
+    /// The line a new Insert session starts with only autoindent on it.
+    pending_auto_indent: Option<LineIdx>,
+    /// The directory that file names in commands are relative to.
+    cwd: Option<EnvPath>,
+    /// The home directory, for `~/`.
+    home: Option<EnvPath>,
+    /// Every file is edited with 'readonly' set (`-R`).
+    read_only_all: bool,
+    /// Every file is edited with 'binary' set (`-b`).
+    binary_all: bool,
+    /// The write the file service is carrying out.
+    pending_write: Option<PendingWrite>,
+    /// The question waiting for an answer.
+    prompt: Option<(Prompt, PromptPurpose)>,
+    /// Buffers whose files are being read again.
+    reloading: Vec<BufferId>,
+    /// A check for changes made by others waits for Normal mode.
+    check_wanted: bool,
+    /// Recover the first file opened (`vied -r {file}`).
+    recover_first: bool,
+    /// The buffer to recover once its file has been read (`:recover`).
+    recover_on_load: Option<BufferId>,
+    /// Recovered text waiting for the user's answer.
+    recovered: Option<(BufferId, Text)>,
+    /// When the warning about unprotected edits was last shown.
+    unprotected_warned: Option<Duration>,
+}
+
+impl Editor {
+    /// Creates an editor showing an empty scratch buffer.
+    #[must_use]
+    #[ensures(ret.cursor_is_valid(), "the cursor lies on a character of its buffer")]
+    pub fn new(config: EditorConfig, clock: Arc<dyn Clock>) -> Self {
+        let mut buffers = SlotMap::with_key();
+        let scratch = buffers.insert_with_key(|id| Buffer::new(id, None));
+        let mut editor = Self {
+            buffers,
+            window: Window::new(scratch, 1, 1),
+            mode: Mode::Normal,
+            parser: NormalParser::default(),
+            command_line: String::new(),
+            message: None,
+            options: config.options,
+            leader: config.leader,
+            test_hooks: config.test_hooks,
+            clock,
+            screen_width: config.width,
+            screen_height: config.height,
+            redraw: true,
+            exit: None,
+            error_unseen: false,
+            message_serial: 0,
+            effects: Vec::new(),
+            registers: Registers::default(),
+            last_find: None,
+            visual: None,
+            insert: None,
+            redo: None,
+            redo_pending: None,
+            repeating: false,
+            recording: None,
+            last_executed: None,
+            typeahead: Typeahead::default(),
+            interrupt: config.interrupt,
+            clipboard_access: config.clipboard,
+            clipboard_wait: None,
+            clipboard_fresh: None,
+            deferred: Vec::new(),
+            failed: false,
+            line_undo: None,
+            pcmark: None,
+            file_marks: [None; 26],
+            pending_auto_indent: None,
+            cwd: config.cwd,
+            home: config.home,
+            read_only_all: config.read_only,
+            binary_all: config.binary,
+            pending_write: None,
+            prompt: None,
+            reloading: Vec::new(),
+            check_wanted: false,
+            recover_first: config.recover,
+            recover_on_load: None,
+            recovered: None,
+            unprotected_warned: None,
+        };
+        editor.layout();
+        editor
+    }
+
+    /// Opens files: one buffer each, the window showing the first. Returns the effect that
+    /// reads the first file. As in Vim (`:help argument-list`), the other files are read when
+    /// their buffers are first shown, so opening many files never floods the file service.
+    ///
+    /// # Panics
+    ///
+    /// In debug and test builds, panics if opening leaves the cursor off a character of its
+    /// buffer, or asks to read more than one file (contract violations).
+    #[ensures(self.cursor_is_valid(), "the cursor lies on a character of its buffer")]
+    #[ensures(ret.len() <= 1, "only the file the window shows is read")]
+    pub fn open(&mut self, locations: Vec<Location>) -> Vec<Effect> {
+        let mut first = None;
+        for location in locations {
+            let id = self
+                .buffers
+                .insert_with_key(|id| Buffer::new(id, Some(location)));
+            first.get_or_insert(id);
+        }
+        let Some(first) = first else {
+            return Vec::new();
+        };
+        if std::mem::take(&mut self.recover_first) {
+            self.recover_on_load = Some(first);
+        }
+        let previous = self.window.buffer();
+        self.window.set_buffer(first);
+        if self
+            .buffers
+            .get(previous)
+            .is_some_and(|b| b.location().is_none() && !b.is_modified())
+        {
+            self.buffers.remove(previous);
+        }
+        self.update_file_registers();
+        self.redraw = true;
+        self.start_load(first).into_iter().collect()
+    }
+
+    /// Marks a buffer's file as being read and returns the effect that reads it, if the buffer
+    /// has a file that has not been read.
+    fn start_load(&mut self, buffer: BufferId) -> Option<Effect> {
+        let buf = self.buffers.get_mut(buffer)?;
+        if buf.load_state() != LoadState::NotLoaded {
+            return None;
+        }
+        let location = buf.location()?.clone();
+        buf.set_load_state(LoadState::Loading {
+            bytes: 0,
+            total: None,
+        });
+        Some(Effect::LoadFile {
+            buffer,
+            location,
+            binary: self.binary_all,
+        })
+    }
+
+    /// Shows messages, such as configuration errors found at startup.
+    ///
+    /// The first message is shown with a count of the others; all go to the log.
+    pub fn report_errors(&mut self, errors: &[String]) {
+        match errors {
+            [] => {}
+            [only] => self.set_message(MessageKind::Error, only.clone()),
+            [first, rest @ ..] => self.set_message(
+                MessageKind::Error,
+                format!("{first} (and {} more; see the log)", rest.len()),
+            ),
+        }
+    }
+
+    /// Handles one event and returns the effects to carry out.
+    ///
+    /// # Panics
+    ///
+    /// In debug and test builds, panics if handling leaves the cursor off a character of its
+    /// buffer (contract violation).
+    #[ensures(self.cursor_is_valid(), "the cursor lies on a character of its buffer")]
+    pub fn handle(&mut self, event: Event) -> Vec<Effect> {
+        if self.exit.is_some() {
+            return Vec::new();
+        }
+        match event {
+            Event::Terminal(TerminalEvent::Key(key)) => self.handle_key(key),
+            Event::Terminal(TerminalEvent::Paste(text)) => {
+                if self.clipboard_wait.is_some() {
+                    // Held like keys, so that nothing changes under a waiting command.
+                    self.typeahead.hold_paste(text);
+                } else {
+                    self.handle_paste(&text);
+                }
+            }
+            Event::Terminal(TerminalEvent::Resize { width, height }) => {
+                self.screen_width = width;
+                self.screen_height = height;
+                self.layout();
+            }
+            // Vim checks for changes made by others when it regains focus (`:help timestamp`).
+            Event::Terminal(TerminalEvent::FocusGained) => self.check_current_file(),
+            Event::Terminal(TerminalEvent::FocusLost) => {}
+            Event::Timer(TYPEAHEAD_TIMER) => self.run_typeahead(),
+            Event::Timer(CLIPBOARD_TIMER) => self.clipboard_timed_out(),
+            Event::Timer(_) => {}
+            Event::Service(message) => self.handle_service(message),
+            Event::Shutdown(reason) => {
+                let status = match reason {
+                    ShutdownReason::Terminate | ShutdownReason::Hangup => ExitStatus::FAILURE,
+                };
+                self.exit = Some(status);
+                self.effects.push(Effect::Exit(status));
+            }
+        }
+        if self.exit.is_none() {
+            self.run_wanted_check();
+        }
+        self.collect_journal();
+        std::mem::take(&mut self.effects)
+    }
+
+    /// Returns `true` if the cursor lies at the start of a grapheme cluster of its buffer, as
+    /// Normal mode requires (never inside a cluster, and never past the end of a non-empty
+    /// line). In Insert and Replace modes the cursor may also lie just past the end of a line.
+    #[must_use]
+    pub fn cursor_is_valid(&self) -> bool {
+        let Some(buffer) = self.buffers.get(self.window.buffer()) else {
+            return false;
+        };
+        let text = buffer.text();
+        let pos = self.window.cursor();
+        if !text.is_valid_position(pos) {
+            return false;
+        }
+        let Some(line) = text.line(pos.line) else {
+            return false;
+        };
+        let len = line.len_bytes();
+        let col = pos.col.get();
+        if self.mode.is_insert() {
+            return col <= len && is_grapheme_boundary(line, col);
+        }
+        len == 0 || (col < len && is_grapheme_boundary(line, col))
+    }
+
+    /// Returns and clears the flag that says the screen needs redrawing.
+    pub fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.redraw)
+    }
+
+    /// Returns the exit status, once the editor has decided to exit.
+    #[must_use]
+    pub fn exit_status(&self) -> Option<ExitStatus> {
+        self.exit
+    }
+
+    /// Returns the window.
+    #[must_use]
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+
+    /// Returns a buffer.
+    #[must_use]
+    pub fn buffer(&self, id: BufferId) -> Option<&Buffer> {
+        self.buffers.get(id)
+    }
+
+    /// Returns the buffer shown in the window.
+    #[must_use]
+    pub fn current_buffer(&self) -> Option<&Buffer> {
+        self.buffers.get(self.window.buffer())
+    }
+
+    /// Iterates over all buffers.
+    pub fn buffers(&self) -> impl Iterator<Item = &Buffer> {
+        self.buffers.values()
+    }
+
+    /// Returns the mode.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Returns the text typed on the command line.
+    #[must_use]
+    pub fn command_line(&self) -> &str {
+        &self.command_line
+    }
+
+    /// Returns the message to show, if any.
+    #[must_use]
+    pub fn message(&self) -> Option<&Message> {
+        self.message.as_ref()
+    }
+
+    /// Returns the keys of a partly typed command, for `showcmd`.
+    #[must_use]
+    pub fn pending_keys(&self) -> &str {
+        self.parser.pending_keys()
+    }
+
+    /// Returns the register a macro is being recorded into, for the `recording @q` message.
+    #[must_use]
+    pub fn recording(&self) -> Option<RegisterName> {
+        self.recording.as_ref().map(Recording::register)
+    }
+
+    /// Returns the registers.
+    #[must_use]
+    pub fn registers(&self) -> &Registers {
+        &self.registers
+    }
+
+    /// Returns the Visual selection, in Visual mode.
+    #[must_use]
+    pub fn selection(&self) -> Option<Selection> {
+        let state = self.visual?;
+        let tabstop = self.tabstop();
+        let text = self.current_buffer()?.text();
+        Some(visual::selection(
+            text,
+            state,
+            self.window.cursor(),
+            self.window.curswant(),
+            tabstop,
+        ))
+    }
+
+    /// Returns `true` while keys from a macro or a repeat are waiting to run.
+    #[must_use]
+    pub fn has_typeahead(&self) -> bool {
+        self.typeahead.has_stuffed()
+    }
+
+    /// Returns the global option values.
+    #[must_use]
+    pub fn options(&self) -> &OptionStore {
+        &self.options
+    }
+
+    /// Returns the local option values that apply in the window.
+    #[must_use]
+    pub fn option_context(&self) -> OptionContext<'_> {
+        OptionContext {
+            window: Some(self.window.options()),
+            buffer: self.current_buffer().map(Buffer::options),
+        }
+    }
+
+    /// Returns `true` if test-only hooks such as `:DebugPanic` may run.
+    #[must_use]
+    pub fn test_hooks_enabled(&self) -> bool {
+        self.test_hooks
+    }
+
+    /// Returns the key `<Leader>` stands for.
+    #[must_use]
+    pub fn leader(&self) -> KeyInput {
+        self.leader
+    }
+
+    /// Returns the terminal size as (columns, rows).
+    #[must_use]
+    pub fn screen_size(&self) -> (u16, u16) {
+        (self.screen_width, self.screen_height)
+    }
+
+    /// Moves the cursor to `pos` without making a jump, as when a file is opened at a line or
+    /// a mouse click places the cursor.
+    ///
+    /// The position is clamped to the text: to its last line, to the start of the grapheme
+    /// cluster that contains it, and outside Insert mode to the last character of a non-empty
+    /// line. Without a buffer the cursor does not move.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::sync::Arc;
+    /// use vied::core::clock::ManualClock;
+    /// use vied::core::editor::{Editor, EditorConfig};
+    /// use vied::core::event::{Effect, Event, LoadedFile, ServiceMessage};
+    /// use vied::core::location::{EnvPath, Location};
+    /// use vied::core::text::{ByteCol, LineIdx, Position, Text};
+    ///
+    /// let mut editor = Editor::new(EditorConfig::default(), Arc::new(ManualClock::default()));
+    /// let effects = editor.open(vec![Location::local(EnvPath::new("/notes.txt")?)]);
+    /// let Some(Effect::LoadFile { buffer, .. }) = effects.first().cloned() else {
+    ///     return Err("opening a file reads it".into());
+    /// };
+    /// let file = LoadedFile { text: Text::from("one\ntwo"), metadata: Default::default(), bytes: 7 };
+    /// editor.handle(Event::Service(ServiceMessage::FileLoaded { buffer, result: Ok(file) }));
+    ///
+    /// editor.set_cursor_position(Position::new(LineIdx::new(9), ByteCol::new(9)));
+    /// assert_eq!(editor.window().cursor(), Position::new(LineIdx::new(1), ByteCol::new(2)));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_cursor_position(&mut self, pos: Position) {
+        if self.text().is_none() {
+            return;
+        }
+        let pos = self.clamped(pos);
+        self.set_cursor(pos);
+        self.clamp_cursor();
+        let pos = self.window.cursor();
+        self.set_cursor(pos);
+        self.scroll_to_cursor();
+        self.redraw = true;
+    }
+
+    /// Returns `true` if the window has a status line (`laststatus`).
+    #[must_use]
+    pub fn has_status_line(&self) -> bool {
+        self.options
+            .number(OptionId::LastStatus, OptionContext::default())
+            == 2
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Messages.
+    // ---------------------------------------------------------------------------------------
+
+    fn set_message(&mut self, kind: MessageKind, text: String) {
+        if kind == MessageKind::Info && self.error_unseen {
+            return;
+        }
+        self.error_unseen = kind == MessageKind::Error;
+        self.message_serial = self.message_serial.wrapping_add(1);
+        self.message = Some(Message {
+            text,
+            kind,
+            at: self.clock.now(),
+        });
+        self.redraw = true;
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.set_message(MessageKind::Info, text.into());
+    }
+
+    /// Shows an error and fails the current command, which stops a running macro.
+    fn error(&mut self, text: impl Into<String>) {
+        self.set_message(MessageKind::Error, text.into());
+        self.failed = true;
+    }
+
+    /// Fails the current command without a message (Vim beeps).
+    fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    fn clear_message(&mut self) {
+        if !self.error_unseen {
+            self.message = None;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Options.
+    // ---------------------------------------------------------------------------------------
+
+    fn number_option(&self, id: OptionId) -> usize {
+        usize::try_from(self.options.number(id, self.option_context())).unwrap_or(0)
+    }
+
+    fn flag_option(&self, id: OptionId) -> bool {
+        self.options.flag(id, self.option_context())
+    }
+
+    fn list_option(&self, id: OptionId) -> Vec<String> {
+        match self.options.get(id, self.option_context()) {
+            OptionValue::StringList(items) => items,
+            OptionValue::String(s) | OptionValue::FlagList(s) => {
+                s.split(',').map(str::to_string).collect()
+            }
+            OptionValue::Bool(_) | OptionValue::Number(_) => Vec::new(),
+        }
+    }
+
+    fn tabstop(&self) -> usize {
+        self.number_option(OptionId::TabStop).max(1)
+    }
+
+    fn shiftwidth(&self) -> usize {
+        match self.number_option(OptionId::ShiftWidth) {
+            0 => self.tabstop(),
+            n => n,
+        }
+    }
+
+    fn keywords(&self) -> Keywords {
+        Keywords::parse(&self.list_option(OptionId::IsKeyword).join(","))
+    }
+
+    fn startofline(&self) -> bool {
+        self.flag_option(OptionId::StartOfLine)
+    }
+
+    fn clipboard_option(&self) -> ClipboardOption {
+        let items = self.list_option(OptionId::Clipboard);
+        if items.iter().any(|i| i == "unnamedplus") {
+            ClipboardOption::UnnamedPlus
+        } else if items.iter().any(|i| i == "unnamed") {
+            ClipboardOption::Unnamed
+        } else {
+            ClipboardOption::None
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Keys.
+    // ---------------------------------------------------------------------------------------
+
+    fn handle_key(&mut self, key: KeyInput) {
+        self.redraw = true;
+        if self.clipboard_wait.is_some() {
+            if key == KeyInput::ctrl('c') {
+                self.cancel_clipboard_wait();
+            } else {
+                self.typeahead.push_typed(key);
+            }
+            return;
+        }
+        self.typeahead.push_typed(key);
+        self.run_typeahead();
+    }
+
+    /// Runs one key in the current mode.
+    fn process_key(&mut self, key: KeyInput) {
+        if self.prompt.is_some() {
+            // The next key answers the question, as in Vim's confirm().
+            self.prompt_key(key);
+            return;
+        }
+        let shown = self.mode_display();
+        let serial = self.message_serial;
+        match self.mode {
+            Mode::Normal | Mode::Visual(_) | Mode::InsertNormal => self.normal_key(key),
+            Mode::Insert | Mode::Replace => self.insert_key(key),
+            Mode::CommandLine => self.command_line_key(key),
+        }
+        // Showing or removing the mode message, or `recording`, clears the command line
+        // (Vim's showmode()): a message from an earlier key would hide the new mode.
+        if self.message_serial == serial && self.mode_display() != shown {
+            self.clear_message();
+        }
+    }
+
+    /// What the command line shows when there is no message: the mode, if 'showmode' is
+    /// set, and the register being recorded into.
+    fn mode_display(&self) -> (Option<&'static str>, Option<RegisterName>) {
+        let mode = self
+            .options
+            .flag(OptionId::ShowMode, self.option_context())
+            .then(|| self.mode.show())
+            .flatten();
+        (mode, self.recording())
+    }
+
+    /// Inserts pasted text: as one undo step in Insert mode and in Normal mode (before the
+    /// cursor, like `P`), and its first line on the command line.
+    fn handle_paste(&mut self, text: &str) {
+        self.redraw = true;
+        if self.prompt.is_some() {
+            // A question is answered with one key; pasted text does not answer it.
+            return;
+        }
+        match self.mode {
+            Mode::CommandLine => self.paste_command_line(text),
+            Mode::Insert | Mode::Replace => self.paste_insert(text),
+            Mode::Normal | Mode::Visual(_) | Mode::InsertNormal => self.paste_normal(text),
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Services.
+    // ---------------------------------------------------------------------------------------
+
+    fn handle_service(&mut self, message: ServiceMessage) {
+        match message {
+            ServiceMessage::LoadProgress {
+                buffer,
+                bytes,
+                total,
+            } => {
+                let Some(buf) = self.buffers.get_mut(buffer) else {
+                    return;
+                };
+                buf.set_load_state(LoadState::Loading { bytes, total });
+                if buffer == self.window.buffer() {
+                    let progress = match total {
+                        Some(total) if total > 0 => {
+                            format!("{}%", bytes.saturating_mul(100) / total)
+                        }
+                        _ => format!("{bytes} bytes"),
+                    };
+                    let text = format!("\"{}\" loading... {progress}", buf.display_name());
+                    self.info(text);
+                }
+            }
+            // Messages that change buffers wait until the command waiting for the clipboard
+            // has run.
+            ServiceMessage::FileLoaded { .. }
+            | ServiceMessage::FileWritten { .. }
+            | ServiceMessage::FileChanged { .. }
+            | ServiceMessage::FileTouched { .. }
+            | ServiceMessage::RecoveryFound { .. }
+                if self.clipboard_wait.is_some() =>
+            {
+                self.deferred.push(message);
+            }
+            ServiceMessage::FileLoaded { buffer, result } => match result {
+                Ok(file) => self.file_loaded(buffer, file),
+                Err(failure) => self.load_failed(buffer, &failure),
+            },
+            ServiceMessage::FileWritten {
+                buffer,
+                revision,
+                location,
+                result,
+            } => self.file_written(buffer, revision, &location, result),
+            ServiceMessage::FileChanged { buffer, change } => self.file_changed(buffer, change),
+            ServiceMessage::FileTouched { buffer } => self.file_touched(buffer),
+            ServiceMessage::RecoveryFound {
+                buffer,
+                explicit,
+                found,
+            } => self.recovery_found(buffer, explicit, found),
+            ServiceMessage::RecoveryStatus { buffer, problem } => {
+                self.recovery_status(buffer, problem);
+            }
+            ServiceMessage::FileClassified {
+                buffer,
+                location,
+                skip_listed,
+            } => self.file_classified(buffer, &location, skip_listed),
+            ServiceMessage::Busy { service } => {
+                self.set_message(
+                    MessageKind::Error,
+                    format!("vied: the {service} is busy; try again"),
+                );
+            }
+            ServiceMessage::ClipboardText { selection, text } => {
+                self.clipboard_arrived(selection, text);
+            }
+            ServiceMessage::ClipboardWriteFailed { selection, text } => {
+                // No clipboard is reachable: from now on the terminal carries the text, and
+                // reads use the text written last (design §6.5).
+                if self.clipboard_access == ClipboardAccess::ReadWrite {
+                    self.clipboard_access = ClipboardAccess::WriteOnly;
+                    self.set_clipboard(selection, text);
+                }
+            }
+        }
+    }
+
+    fn file_loaded(&mut self, buffer: BufferId, file: LoadedFile) {
+        let reload = self.reloading.contains(&buffer);
+        let Some(buf) = self.buffers.get(buffer) else {
+            return;
+        };
+        if !reload && !matches!(buf.load_state(), LoadState::Loading { .. }) {
+            // The buffer was abandoned while its file was read.
+            return;
+        }
+        let metadata = file.metadata;
+        let bytes = file.bytes;
+        // Vim counts the lines read: an empty file has none.
+        let lines = if bytes == 0 { 0 } else { file.text.len_lines() };
+        if reload {
+            self.reloaded(buffer, file);
+            self.reloading.retain(|b| *b != buffer);
+            // The changes were discarded.
+            self.remove_recovery(buffer);
+        } else {
+            let now = self.clock.now();
+            if let Some(buf) = self.buffers.get_mut(buffer) {
+                buf.set_loaded(file.text, metadata, now);
+            }
+        }
+        // A file with characters that could not be decoded is read-only, as in Vim, so that
+        // writing it does not silently replace them.
+        let read_only = metadata.read_only || self.read_only_all || metadata.conversion_error;
+        let Some(buf) = self.buffers.get_mut(buffer) else {
+            return;
+        };
+        let local = buf.options_mut();
+        let fileformat = metadata.line_ending.to_string();
+        let _ = local.set(OptionId::FileFormat, OptionValue::String(fileformat));
+        let _ = local.set(OptionId::EndOfLine, OptionValue::Bool(metadata.end_of_line));
+        let _ = local.set(OptionId::ReadOnly, OptionValue::Bool(read_only));
+        let _ = local.set(
+            OptionId::FileEncoding,
+            OptionValue::String(metadata.encoding.to_string()),
+        );
+        let _ = local.set(OptionId::Binary, OptionValue::Bool(metadata.binary));
+        if metadata.binary {
+            // As `:set binary` does in Vim (design §5.6, D33).
+            let _ = local.set(OptionId::ExpandTab, OptionValue::Bool(false));
+            let _ = local.set(OptionId::TextWidth, OptionValue::Number(0));
+            let _ = local.set(OptionId::FixEndOfLine, OptionValue::Bool(false));
+        }
+
+        let mut flags = Vec::new();
+        if read_only {
+            flags.push("[readonly]".to_string());
+        }
+        if metadata.binary {
+            flags.push("[binary]".to_string());
+        } else if metadata.encoding != crate::core::buffer::Encoding::Utf8 {
+            flags.push(format!("[{}]", metadata.encoding));
+        }
+        if metadata.conversion_error {
+            flags.push("[CONVERSION ERROR]".to_string());
+        }
+        if metadata.line_ending == LineEnding::Dos {
+            flags.push("[dos]".to_string());
+        }
+        if !metadata.end_of_line && bytes > 0 {
+            flags.push("[noeol]".to_string());
+        }
+        let mut text = format!("\"{}\"", buf.display_name());
+        for flag in flags {
+            text.push(' ');
+            text.push_str(&flag);
+        }
+        text.push_str(&format!(" {lines}L, {bytes}B"));
+        if !reload && let Some(location) = buf.location().cloned() {
+            self.effects.push(Effect::WatchFile { buffer, location });
+        }
+
+        if buffer == self.window.buffer() {
+            if !reload {
+                self.window.set_buffer(buffer);
+                self.leave_visual_quietly();
+                self.insert = None;
+                self.mode = Mode::Normal;
+                self.line_undo = None;
+                self.move_to_line(LineIdx::ZERO, true);
+            }
+            self.info(text);
+        }
+        if !reload {
+            self.find_recovery(buffer);
+        }
+        self.redraw = true;
+    }
+
+    fn load_failed(&mut self, buffer: BufferId, failure: &LoadFailure) {
+        let Some(buf) = self.buffers.get_mut(buffer) else {
+            return;
+        };
+        let name = buf.display_name();
+        if self.reloading.contains(&buffer) {
+            // The text stays as it was; only reading again failed.
+            self.reloading.retain(|b| *b != buffer);
+            if buffer == self.window.buffer() {
+                let text = match failure.kind {
+                    LoadFailureKind::NotFound => {
+                        format!("E211: File \"{name}\" no longer available")
+                    }
+                    _ => format!("vied: could not read \"{name}\" again: {}", failure.detail),
+                };
+                self.error(text);
+            }
+            return;
+        }
+        if !matches!(buf.load_state(), LoadState::Loading { .. }) {
+            // The buffer was abandoned while its file was read.
+            return;
+        }
+        let (state, kind, text) = match failure.kind {
+            LoadFailureKind::NotFound => (
+                LoadState::New,
+                MessageKind::Info,
+                format!("\"{name}\" [New]"),
+            ),
+            LoadFailureKind::PermissionDenied => (
+                LoadState::Failed,
+                MessageKind::Error,
+                format!("\"{name}\" [Permission Denied]"),
+            ),
+            LoadFailureKind::IsDirectory => (
+                LoadState::Failed,
+                MessageKind::Error,
+                format!("\"{name}\" is a directory"),
+            ),
+            LoadFailureKind::KeptChanging => (
+                LoadState::Failed,
+                MessageKind::Error,
+                format!("vied: could not read \"{name}\": it kept changing while being read"),
+            ),
+            LoadFailureKind::TooLarge => (
+                LoadState::Failed,
+                MessageKind::Error,
+                format!("vied: could not read \"{name}\": {}", failure.detail),
+            ),
+            // Nothing was read, so the buffer can be read again later.
+            LoadFailureKind::Busy => (
+                LoadState::NotLoaded,
+                MessageKind::Error,
+                format!("vied: \"{name}\" was not read: {}", failure.detail),
+            ),
+            LoadFailureKind::Other => (
+                LoadState::Failed,
+                MessageKind::Error,
+                format!("vied: could not read \"{name}\": {}", failure.detail),
+            ),
+        };
+        buf.set_load_state(state);
+        if buffer == self.window.buffer() {
+            self.set_message(kind, text);
+        }
+        if state == LoadState::New {
+            // A file that was never written can still have recovery data.
+            self.find_recovery(buffer);
+        }
+    }
+
+    fn update_file_registers(&mut self) {
+        let current = self
+            .current_buffer()
+            .filter(|b| b.location().is_some())
+            .map(Buffer::display_name);
+        self.registers.set_file_names(current, None);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Registers and the clipboard.
+    // ---------------------------------------------------------------------------------------
+
+    /// Resolves the register a command uses: the `clipboard` option routes unnamed
+    /// operations to `*` or `+` (`:help 'clipboard'`).
+    fn resolve_register(&self, register: Option<RegisterName>) -> Option<RegisterName> {
+        match register {
+            None | Some(RegisterName::Unnamed) => match self.clipboard_option() {
+                ClipboardOption::None => None,
+                ClipboardOption::Unnamed => Some(RegisterName::Selection),
+                ClipboardOption::UnnamedPlus => Some(RegisterName::Clipboard),
+            },
+            other => other,
+        }
+    }
+
+    /// Stores yanked or deleted text, and sends text for `+` and `*` to the system clipboard.
+    fn store_register(
+        &mut self,
+        register: Option<RegisterName>,
+        value: RegisterValue,
+        reason: WriteReason,
+    ) {
+        let name = self.resolve_register(register);
+        let sensitive = self.current_buffer().is_some_and(Buffer::is_skip_listed);
+        let value = value.with_sensitive(sensitive);
+        if let Some(clipboard) = self.registers.write(name, value, reason) {
+            self.send_clipboard(clipboard);
+        }
+    }
+
+    fn send_clipboard(&mut self, register: RegisterName) {
+        if self.clipboard_access == ClipboardAccess::None {
+            return;
+        }
+        let Some(selection) = clipboard_selection(register) else {
+            return;
+        };
+        let Some(value) = self.registers.get(register) else {
+            return;
+        };
+        self.set_clipboard(selection, ClipboardText::new(value.text()));
+    }
+
+    /// Sends text to the system clipboard, or through the terminal when only that works.
+    fn set_clipboard(&mut self, selection: ClipboardSelection, text: ClipboardText) {
+        let terminal = self.clipboard_access == ClipboardAccess::WriteOnly;
+        if terminal && osc52_encoded_len(text.as_str().len()) > OSC52_PAYLOAD_LIMIT {
+            self.info(format!(
+                "vied: the text is too large for the terminal's clipboard ({} bytes)",
+                text.as_str().len()
+            ));
+            return;
+        }
+        self.effects.push(Effect::SetClipboard {
+            selection,
+            text,
+            terminal,
+        });
+    }
+
+    /// Returns `true` if the register must first be read from the system clipboard; then a
+    /// read has been requested and `resume` runs when the text arrives (gap G5).
+    fn needs_clipboard(&mut self, register: RegisterName, resume: repeat::Resume) -> bool {
+        if self.clipboard_access != ClipboardAccess::ReadWrite {
+            return false;
+        }
+        let Some(selection) = clipboard_selection(register) else {
+            return false;
+        };
+        if self.clipboard_fresh == Some(selection) {
+            return false;
+        }
+        self.clipboard_wait = Some(ClipboardWait { selection, resume });
+        self.effects.push(Effect::ReadClipboard { selection });
+        self.effects.push(Effect::SetTimer {
+            id: CLIPBOARD_TIMER,
+            after: CLIPBOARD_TIMEOUT,
+        });
+        true
+    }
+
+    fn clipboard_arrived(&mut self, selection: ClipboardSelection, text: Option<ClipboardText>) {
+        let Some(wait) = self.clipboard_wait.take_if(|w| w.selection == selection) else {
+            return;
+        };
+        self.effects.push(Effect::CancelTimer {
+            id: CLIPBOARD_TIMER,
+        });
+        let register = register_for(selection);
+        match text {
+            Some(text) => {
+                let value = register_value_from_clipboard(text.as_str());
+                self.registers.set_clipboard(register, value);
+            }
+            None => self.info("vied: could not read the clipboard; using the last text yanked"),
+        }
+        self.resume_after_clipboard(selection, wait.resume);
+    }
+
+    fn clipboard_timed_out(&mut self) {
+        let Some(wait) = self.clipboard_wait.take() else {
+            return;
+        };
+        self.info("vied: the clipboard did not answer; using the last text yanked");
+        self.resume_after_clipboard(wait.selection, wait.resume);
+    }
+
+    fn cancel_clipboard_wait(&mut self) {
+        if self.clipboard_wait.take().is_some() {
+            self.effects.push(Effect::CancelTimer {
+                id: CLIPBOARD_TIMER,
+            });
+            // Like any interrupt, `<C-c>` also drops the keys typed while waiting.
+            self.typeahead.clear();
+            self.parser.reset();
+            self.info("Interrupted");
+            self.run_deferred();
+            self.run_typeahead();
+        }
+    }
+
+    fn resume_after_clipboard(&mut self, selection: ClipboardSelection, resume: repeat::Resume) {
+        self.clipboard_fresh = Some(selection);
+        self.run_resume(resume);
+        self.clipboard_fresh = None;
+        self.after_key();
+        self.run_deferred();
+        self.run_typeahead();
+    }
+
+    fn run_deferred(&mut self) {
+        for message in std::mem::take(&mut self.deferred) {
+            self.handle_service(message);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Changing text.
+    // ---------------------------------------------------------------------------------------
+
+    /// Applies `edits` to the window's buffer as one transaction and passes the change set to
+    /// everything that tracks positions (plan M1.1): the undo group, marks, the jump list,
+    /// the change list, and the cursor. Returns `None`, with an error message, if the buffer
+    /// could not be changed.
+    fn apply_edits(&mut self, edits: Vec<Edit>) -> Option<ChangeSet> {
+        let transaction = Transaction::new(edits);
+        if transaction.is_noop() {
+            return None;
+        }
+        let id = self.window.buffer();
+        let cursor = self.window.cursor();
+        let buf = self.buffers.get_mut(id)?;
+        if let Err(fault) = transaction.validate(buf.text()) {
+            crate::core::violation::report("Editor::apply_edits", WELL_FORMED);
+            self.error(format!("vied: internal error: {fault}"));
+            return None;
+        }
+        self.note_line_undo(&transaction);
+        let now = self.clock.now();
+        let buf = self.buffers.get_mut(id)?;
+        match buf.apply(&transaction) {
+            Ok(change) => {
+                buf.undo_tree_mut().record(&change, cursor, now);
+                self.after_change(id, &change, true);
+                if !self.reloading.contains(&id) {
+                    self.warn_if_readonly();
+                }
+                Some(change)
+            }
+            Err(error) => {
+                self.error(format!("vied: internal error: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Updates positions after `change` was applied to `buffer`.
+    fn after_change(&mut self, buffer: BufferId, change: &ChangeSet, record: bool) {
+        let textwidth = self.number_option(OptionId::TextWidth);
+        let cursor = self.window.cursor();
+        if let Some(buf) = self.buffers.get_mut(buffer) {
+            buf.marks_mut().map(change);
+            if let Some(mut last) = buf.last_visual() {
+                last.anchor = map_kept(last.anchor, change);
+                last.cursor = map_kept(last.cursor, change);
+                buf.set_last_visual(last);
+            }
+            if record && let Some(first) = change.records().first() {
+                buf.marks_mut().record_change(first.start, textwidth);
+            }
+        }
+        self.window.jumps_mut().map(buffer, change);
+        self.map_line_undo(buffer, change);
+        if let Some(pcmark) = self.pcmark.as_mut()
+            && buffer == self.window.buffer()
+        {
+            *pcmark = map_kept(*pcmark, change);
+        }
+        for (b, pos) in self.file_marks.iter_mut().flatten() {
+            if *b == buffer {
+                *pos = map_kept(*pos, change);
+            }
+        }
+        if buffer == self.window.buffer() {
+            let moved = change.map_position(cursor, Bias::Left);
+            self.window.set_cursor_keep_curswant(moved);
+            if let Some(visual) = self.visual.as_mut() {
+                visual.anchor = change.map_position(visual.anchor, Bias::Left);
+            }
+        }
+        self.redraw = true;
+    }
+
+    /// Ends the current undo step; the next change starts a new one.
+    fn commit_undo(&mut self) {
+        let levels = self
+            .options
+            .number(OptionId::UndoLevels, self.option_context());
+        if let Some(buf) = self.buffers.get_mut(self.window.buffer()) {
+            buf.undo_tree_mut().commit(levels);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The cursor.
+    // ---------------------------------------------------------------------------------------
+
+    fn text(&self) -> Option<&Text> {
+        self.current_buffer().map(Buffer::text)
+    }
+
+    /// Puts the cursor at `pos`, setting `curswant` from its display column.
+    fn set_cursor(&mut self, pos: Position) {
+        let tabstop = self.tabstop();
+        let want = self
+            .text()
+            .and_then(|t| t.line(pos.line))
+            .map_or(DisplayCol::ZERO, |l| display_col_of(l, pos.col, tabstop));
+        self.window.set_cursor(pos, want);
+    }
+
+    /// Keeps the cursor on its buffer: on a line that exists, on a character boundary, and
+    /// outside Insert mode never past the end of a non-empty line.
+    fn clamp_cursor(&mut self) {
+        let insert = self.mode.is_insert();
+        let Some(text) = self.text() else {
+            return;
+        };
+        let mut pos = self.window.cursor();
+        pos.line = pos.line.min(text.last_line());
+        let Some(line) = text.line(pos.line) else {
+            return;
+        };
+        let len = line.len_bytes();
+        let mut col = pos.col.get().min(len);
+        if !insert && col >= len && len > 0 {
+            col = prev_grapheme_boundary(line, len).unwrap_or(0);
+        }
+        if !is_grapheme_boundary(line, col) {
+            col = prev_grapheme_boundary(line, col).unwrap_or(0);
+        }
+        pos.col = ByteCol::new(col);
+        if pos != self.window.cursor() {
+            self.window.set_cursor_keep_curswant(pos);
+        }
+    }
+
+    /// Moves the cursor to `line` and scrolls to keep it visible.
+    fn move_to_line(&mut self, line: LineIdx, to_first_non_blank: bool) {
+        self.put_cursor_on_line(line, to_first_non_blank);
+        self.scroll_to_cursor();
+    }
+
+    /// Puts the cursor on `line`, either on its first non-blank (which also sets `curswant`)
+    /// or at the column that covers `curswant`.
+    fn put_cursor_on_line(&mut self, line: LineIdx, to_first_non_blank: bool) {
+        let tabstop = self.tabstop();
+        let Some(slice) = self.text().and_then(|t| t.line(line)) else {
+            return;
+        };
+        if to_first_non_blank {
+            let col = first_non_blank(slice);
+            let want = display_col_of(slice, col, tabstop);
+            self.window.set_cursor(Position::new(line, col), want);
+        } else {
+            let col = byte_col_at(slice, self.window.curswant(), tabstop);
+            self.window
+                .set_cursor_keep_curswant(Position::new(line, col));
+        }
+    }
+
+    /// Leaves Visual mode without a message, remembering the selection for `gv`.
+    fn leave_visual_quietly(&mut self) {
+        if let Some(state) = self.visual.take() {
+            let cursor = self.window.cursor();
+            let to_end = self.window.curswant() == END_OF_LINE;
+            if let Some(buf) = self.buffers.get_mut(self.window.buffer()) {
+                buf.set_last_visual(LastVisual {
+                    kind: state.kind,
+                    anchor: state.anchor,
+                    cursor,
+                    to_end,
+                });
+                let (start, end) = if state.anchor <= cursor {
+                    (state.anchor, cursor)
+                } else {
+                    (cursor, state.anchor)
+                };
+                buf.marks_mut().visual_start = Some(start);
+                buf.marks_mut().visual_end = Some(end);
+            }
+        }
+        if matches!(self.mode, Mode::Visual(_)) {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// Returns the kind of the Visual selection, in Visual mode.
+    fn visual_kind(&self) -> Option<VisualKind> {
+        self.visual.map(|v| v.kind)
+    }
+
+    /// Takes and clears the interrupt flag.
+    fn take_interrupt(&self) -> bool {
+        self.interrupt
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::SeqCst))
+    }
+}
+
+/// Maps a position through a change, keeping it where it was if its text was deleted.
+fn map_kept(pos: Position, change: &ChangeSet) -> Position {
+    match map_mark(pos, change) {
+        MarkMove::Moved(pos) | MarkMove::Deleted(pos) => pos,
+    }
+}
+
+fn clipboard_selection(register: RegisterName) -> Option<ClipboardSelection> {
+    match register {
+        RegisterName::Clipboard => Some(ClipboardSelection::Clipboard),
+        RegisterName::Selection => Some(ClipboardSelection::Primary),
+        _ => None,
+    }
+}
+
+fn register_for(selection: ClipboardSelection) -> RegisterName {
+    match selection {
+        ClipboardSelection::Clipboard => RegisterName::Clipboard,
+        ClipboardSelection::Primary => RegisterName::Selection,
+    }
+}
+
+/// Text from the system clipboard is linewise if it ends with a line break, as in Vim.
+fn register_value_from_clipboard(text: &str) -> RegisterValue {
+    if text.ends_with('\n') {
+        RegisterValue::linewise(text)
+    } else {
+        RegisterValue::charwise(text)
+    }
+}

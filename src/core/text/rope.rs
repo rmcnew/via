@@ -9,10 +9,12 @@
 //! recorded in its metadata (`endofline`), as in Vim, so an empty buffer has one empty line.
 
 use std::fmt;
+use std::ops::Range;
 
 use contracts::requires;
 use ropey::{Rope, RopeSlice};
 
+use super::change::TransactionFault;
 use super::coords::{ByteCol, ByteIdx, CharIdx, LineIdx, Position};
 use crate::core::violation;
 
@@ -58,6 +60,21 @@ pub enum TextError {
         col: usize,
         /// The length of the line in bytes.
         len: usize,
+    },
+    /// A transaction's edits are unsorted, overlap, fall outside the text, or split a
+    /// character; the text is left unchanged.
+    #[error("malformed transaction: {fault}")]
+    MalformedTransaction {
+        /// What is wrong with it.
+        fault: TransactionFault,
+    },
+    /// A byte range ends before it starts.
+    #[error("byte range {start}..{end} ends before it starts")]
+    ReversedRange {
+        /// The start of the range.
+        start: usize,
+        /// The end of the range.
+        end: usize,
     },
 }
 
@@ -353,6 +370,108 @@ impl Text {
     pub fn is_valid_position(&self, pos: Position) -> bool {
         self.position_to_byte(pos)
             .is_ok_and(|offset| self.is_char_boundary(offset))
+    }
+
+    /// Returns the byte at `offset`, or `None` at or past the end of the text.
+    #[must_use]
+    pub fn byte(&self, offset: ByteIdx) -> Option<u8> {
+        self.rope.get_byte(offset.get())
+    }
+
+    /// Returns the character that starts at `offset`, or `None` if `offset` is at or past the
+    /// end of the text or not on a character boundary.
+    #[must_use]
+    pub fn char_at(&self, offset: ByteIdx) -> Option<char> {
+        if !self.is_char_boundary(offset) {
+            return None;
+        }
+        let index = self.rope.try_byte_to_char(offset.get()).ok()?;
+        self.rope.get_char(index)
+    }
+
+    /// Returns the text in `range` as a rope slice, without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TextError::ReversedRange`] if the range ends before it starts,
+    /// [`TextError::ByteOutOfBounds`] if it ends beyond the text, and
+    /// [`TextError::NotCharBoundary`] if an end splits a character.
+    pub fn slice(&self, range: Range<ByteIdx>) -> Result<RopeSlice<'_>, TextError> {
+        self.check_range(&range)?;
+        self.rope
+            .get_byte_slice(range.start.get()..range.end.get())
+            .ok_or(TextError::ByteOutOfBounds {
+                offset: range.end.get(),
+                len: self.len_bytes(),
+            })
+    }
+
+    /// Returns a copy of the text in `range`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Text::slice`].
+    pub fn slice_to_string(&self, range: Range<ByteIdx>) -> Result<String, TextError> {
+        self.slice(range).map(|slice| slice.to_string())
+    }
+
+    /// Returns the whole text as a rope slice.
+    #[must_use]
+    pub fn as_slice(&self) -> RopeSlice<'_> {
+        self.rope.slice(..)
+    }
+
+    /// Replaces `range` with `replacement`.
+    ///
+    /// Only [`Text::apply`](crate::core::text::Text::apply) calls this, after it has checked
+    /// the whole transaction; the checks here repeat that cheaply so that the rope is never
+    /// indexed out of range.
+    pub(super) fn replace(
+        &mut self,
+        range: Range<ByteIdx>,
+        replacement: &str,
+    ) -> Result<(), TextError> {
+        self.check_range(&range)?;
+        let start = self.byte_to_char(range.start)?;
+        let end = self.byte_to_char(range.end)?;
+        if end > start {
+            self.rope.try_remove(start.get()..end.get()).map_err(|_| {
+                TextError::CharOutOfBounds {
+                    index: end.get(),
+                    len: self.rope.len_chars(),
+                }
+            })?;
+        }
+        if !replacement.is_empty() {
+            self.rope
+                .try_insert(start.get(), replacement)
+                .map_err(|_| TextError::CharOutOfBounds {
+                    index: start.get(),
+                    len: self.rope.len_chars(),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn check_range(&self, range: &Range<ByteIdx>) -> Result<(), TextError> {
+        if range.end < range.start {
+            return Err(TextError::ReversedRange {
+                start: range.start.get(),
+                end: range.end.get(),
+            });
+        }
+        if range.end.get() > self.len_bytes() {
+            return Err(TextError::ByteOutOfBounds {
+                offset: range.end.get(),
+                len: self.len_bytes(),
+            });
+        }
+        for end in [range.start, range.end] {
+            if !self.is_char_boundary(end) {
+                return Err(TextError::NotCharBoundary { offset: end.get() });
+            }
+        }
+        Ok(())
     }
 
     fn line_out_of_bounds(&self, line: LineIdx) -> TextError {

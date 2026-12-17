@@ -1,0 +1,12 @@
+---
+source: src/ui/render.rs
+expression: screen
+---
+ne                                      
+two                                     
+W12: Warning: File "/w.txt" has changed 
+and the buffer was changed in vied as we
+ll                                      
+See ":help W12" for more info.          
+[O]K, (L)oad File:                      
+cursor: 19,6

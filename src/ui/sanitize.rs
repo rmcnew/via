@@ -88,6 +88,31 @@ pub fn sanitize_tail(text: &str, width: usize) -> String {
     kept.into_iter().rev().collect()
 }
 
+/// Sanitizes `text` and breaks it into rows of at most `width` display columns, never
+/// splitting a grapheme cluster; an empty text is one empty row. A cluster wider than `width`
+/// is left out.
+#[must_use]
+pub fn wrap_to_width(text: &str, width: usize) -> Vec<String> {
+    let visible = sanitize(text);
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for grapheme in visible.graphemes(true) {
+        let w = grapheme.width();
+        if w > width {
+            continue;
+        }
+        if used + w > width {
+            rows.push(String::new());
+            used = 0;
+        }
+        if let Some(row) = rows.last_mut() {
+            row.push_str(grapheme);
+        }
+        used += w;
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +123,9 @@ mod tests {
         assert_eq!(sanitize_to_width("a\u{1b}b", 3), "a^[");
         assert_eq!(sanitize_tail("abcdef", 3), "def");
         assert_eq!(sanitize_tail("x界", 2), "界");
+        assert_eq!(wrap_to_width("abcde", 2), ["ab", "cd", "e"]);
+        assert_eq!(wrap_to_width("a界b", 2), ["a", "界", "b"]);
+        assert_eq!(wrap_to_width("", 4), [""]);
+        assert_eq!(wrap_to_width("\u{1b}x", 2), ["^[", "x"]);
     }
 }

@@ -83,6 +83,30 @@ impl Dirs {
     pub fn crash_dir(&self) -> PathBuf {
         self.state.join("crash")
     }
+
+    /// Where copies of files written in place are kept until the write succeeds.
+    #[must_use]
+    pub fn backup_dir(&self) -> PathBuf {
+        self.state.join("backup")
+    }
+
+    /// Where such copies of skip-list paths are kept (G26), if there is a runtime directory.
+    #[must_use]
+    pub fn runtime_backup_dir(&self) -> Option<PathBuf> {
+        self.runtime.as_ref().map(|dir| dir.join("backup"))
+    }
+
+    /// Where crash-recovery data goes (design §5.7).
+    #[must_use]
+    pub fn recovery_dir(&self) -> PathBuf {
+        self.state.join("recovery")
+    }
+
+    /// Where recovery data for skip-list paths goes (D38), if there is a runtime directory.
+    #[must_use]
+    pub fn runtime_recovery_dir(&self) -> Option<PathBuf> {
+        self.runtime.as_ref().map(|dir| dir.join("recovery"))
+    }
 }
 
 /// An absolute path from a variable; the XDG specification says relative values are ignored.

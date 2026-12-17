@@ -10,9 +10,12 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tracing::subscriber::DefaultGuard;
+use vied::core::buffer::{Buffer, BufferId};
+use vied::core::event::JournalRecord;
 use vied::core::options::{OptionContext, OptionId, OptionStore};
-use vied::core::text::{ByteIdx, CharIdx, LineIdx, Text, TextError};
+use vied::core::text::{ByteIdx, CharIdx, Edit, LineIdx, Text, TextError, Transaction};
 use vied::env::{CommandSpec, EnvErrorKind, EnvHandle, EnvPath, LocalEnv};
+use vied::persist::format::{FormatError, encode_record};
 
 /// Collects what the log subscriber writes.
 #[derive(Debug, Clone, Default)]
@@ -95,6 +98,28 @@ fn text_conversions_return_errors_and_log_violations() {
 }
 
 #[test]
+fn malformed_transactions_change_nothing_and_log_violations() {
+    let log = Captured::default();
+    let _guard = log.install();
+    let outside = || Transaction::new(vec![Edit::new(ByteIdx::new(10)..ByteIdx::new(12), "x")]);
+    let mut text = Text::from("abc");
+    assert!(matches!(
+        text.apply(&outside()),
+        Err(TextError::MalformedTransaction { .. })
+    ));
+    assert_eq!(text.contents(), "abc");
+    log.take_violation("Text::apply");
+    let mut buffer = Buffer::new(BufferId::default(), None);
+    let revision = buffer.revision();
+    assert!(matches!(
+        buffer.apply(&outside()),
+        Err(TextError::MalformedTransaction { .. })
+    ));
+    assert_eq!(buffer.revision(), revision);
+    log.take_violation("Buffer::apply");
+}
+
+#[test]
 fn option_reads_of_the_wrong_kind_answer_and_log_violations() {
     let log = Captured::default();
     let _guard = log.install();
@@ -128,4 +153,22 @@ async fn environment_calls_return_errors_and_log_violations()
     // The largest limit cannot overflow the length check.
     assert_eq!(env.read_to_end(&path, usize::MAX).await?, b"data");
     Ok(())
+}
+
+#[test]
+fn a_journal_record_numbered_zero_is_refused_and_logged() {
+    let log = Captured::default();
+    let _guard = log.install();
+    let mut out = Vec::new();
+    let record = JournalRecord {
+        seq: 0,
+        transaction: Transaction::single(Edit::insert(ByteIdx::new(0), "x")),
+    };
+    // Replay would skip a record numbered 0, losing the edit without a word.
+    assert!(matches!(
+        encode_record(&mut out, &record),
+        Err(FormatError::Sequence)
+    ));
+    assert!(out.is_empty());
+    log.take_violation("format::encode_record");
 }

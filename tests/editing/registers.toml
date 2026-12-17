@@ -1,0 +1,121 @@
+# Registers (plan M1.5; :help registers).
+
+[[case]]
+name = "named_register_yank_and_put"
+help = "quote_alpha"
+before = "|one two"
+keys = '"ayiww"byiw"ap"bp'
+after = "one tonetw|owo"
+registers = { a = "one", b = "two", '"' = "two" }
+
+[[case]]
+name = "uppercase_register_appends"
+help = "quote_alpha"
+before = "|one two"
+keys = '"ayiww"Ayiw'
+after = "one |two"
+registers = { a = { text = "onetwo", type = "v" } }
+
+[[case]]
+name = "uppercase_register_appends_lines"
+help = "quote_alpha"
+before = "|a\nb"
+keys = '"ayyj"Ayy'
+after = "a\n|b"
+registers = { a = { text = "a\nb\n", type = "V" } }
+
+[[case]]
+name = "appending_a_line_to_characters_makes_lines"
+help = "quote_alpha"
+before = "|a\nb"
+keys = '"aylj"Ayy'
+after = "a\n|b"
+registers = { a = { text = "a\nb\n", type = "V" } }
+
+[[case]]
+name = "yank_sets_register_zero_not_one"
+help = "quote0"
+before = "|a\nb"
+keys = "yyjdd"
+after = "|a"
+registers = { "0" = "a\n", "1" = "b\n", '"' = "b\n" }
+
+[[case]]
+name = "deletes_shift_the_numbered_registers"
+help = "quote_number"
+before = "|a\nb\nc"
+keys = "dddddd"
+after = "|"
+registers = { "1" = "c\n", "2" = "b\n", "3" = "a\n" }
+
+[[case]]
+name = "small_deletes_go_to_the_minus_register"
+help = "quote_-"
+before = "|ab cd"
+keys = "dwx"
+after = "|d"
+registers = { "-" = "c", "1" = "" }
+
+[[case]]
+name = "percent_motion_deletes_use_register_one"
+help = "quote1"
+before = "|(a) b"
+keys = "d%"
+after = "| b"
+registers = { "1" = "(a)", "-" = "(a)" }
+
+[[case]]
+name = "named_deletes_skip_the_small_delete_register"
+help = "quote_-"
+before = "|ab"
+keys = '"ax'
+after = "|b"
+registers = { a = "a", "-" = "" }
+
+[[case]]
+name = "black_hole_register_keeps_the_others"
+help = "quote_"
+before = "|ab"
+keys = 'yl"_xp'
+after = "b|a"
+registers = { '"' = "a" }
+
+[[case]]
+name = "dot_register_holds_the_last_insert"
+help = "quote."
+before = "|"
+keys = "ihello<Esc>"
+after = "hell|o"
+registers = { "." = "hello" }
+
+[[case]]
+name = "put_from_the_dot_register"
+help = "quote."
+before = "|x"
+keys = 'iab<Esc>".p'
+after = "aba|bx"
+
+[[case]]
+name = "numbered_put_counts_up_with_dot"
+help = "redo-register"
+before = "|a\nb\nc\nx"
+keys = 'dddddd"1p..'
+after = "x\nc\nb\n|a"
+
+# The harness's Vim runs without a display, so it has no clipboard; these cases run in vied only.
+[[case]]
+name = "clipboard_register_round_trip"
+help = "quote+"
+before = "|ab"
+keys = '"+yl$"+p'
+after = "ab|a"
+vim = false
+
+[[case]]
+name = "clipboard_unnamedplus_uses_plus"
+help = "'clipboard'"
+options = "clipboard=unnamedplus"
+before = "|ab"
+keys = 'ylx"+P'
+after = "|ab"
+vim = false

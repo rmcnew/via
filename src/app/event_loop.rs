@@ -38,13 +38,29 @@ pub trait Screen {
     ///
     /// Returns the I/O error if drawing fails, for example because the terminal is gone.
     fn draw(&mut self, editor: &Editor) -> io::Result<()>;
+
+    /// Writes an escape sequence that is not drawn, such as OSC 52, between frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error if writing fails.
+    fn write_sequence(&mut self, sequence: &str) -> io::Result<()> {
+        let _ = sequence;
+        Ok(())
+    }
 }
 
-impl<B: ratatui::backend::Backend> Screen for ratatui::Terminal<B> {
+impl<B: ratatui::backend::Backend + io::Write> Screen for ratatui::Terminal<B> {
     fn draw(&mut self, editor: &Editor) -> io::Result<()> {
         ratatui::Terminal::draw(self, |frame| crate::ui::draw(frame, editor))
             .map(|_| ())
             .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn write_sequence(&mut self, sequence: &str) -> io::Result<()> {
+        let backend = self.backend_mut();
+        backend.write_all(sequence.as_bytes())?;
+        io::Write::flush(backend)
     }
 }
 
@@ -88,6 +104,11 @@ pub async fn run(
             }
             last_draw = Some(now);
             dirty = false;
+        }
+        for sequence in dispatcher.take_terminal_writes() {
+            if let Err(error) = screen.write_sequence(&sequence) {
+                tracing::warn!(%error, "could not write to the terminal");
+            }
         }
         if let Some(effects) = startup.take() {
             for effect in effects {
@@ -301,6 +322,7 @@ mod tests {
             Effect::LoadFile {
                 buffer: crate::core::buffer::BufferId::default(),
                 location: location("/other"),
+                binary: false,
             },
             &mut feedback,
         );

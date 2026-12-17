@@ -1,0 +1,10 @@
+# Intentional differences from Vim (AGENTS.md §10, plan M1.3).
+#
+# Each entry names a case in this directory whose expected result differs from Vim's, with the
+# reason and the design section or :help tag it comes from. The Vim differential test fails if
+# a listed case agrees with Vim, so the list stays accurate.
+#
+# [[deviation]]
+# case = "name_of_the_case"
+# reason = "why vied differs"
+# reference = "design §N or :help tag"

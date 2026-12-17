@@ -1,10 +1,13 @@
 //! Reading a file into buffer text (design §5.6, A11).
 
+use std::time::SystemTime;
+
 use bytes::Bytes;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use super::decode::{Decoded, Decoder};
+use super::decode::{DecodeError, DecodeOptions, Decoded, Decoder};
+use crate::core::buffer::Fingerprint;
 use crate::core::event::{LoadFailure, LoadFailureKind, LoadedFile};
 use crate::env::{EnvError, EnvErrorKind, EnvHandle, EnvPath, FileKind, FileStat};
 
@@ -19,6 +22,9 @@ pub const MIB: u64 = 1024 * 1024;
 
 /// The largest file vied reads unless configured otherwise: 1024 MiB.
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 1024 * MIB;
+
+/// The default of `[files] hash_limit_mib`: files up to this size are hashed.
+pub const DEFAULT_HASH_LIMIT: u64 = 64 * MIB;
 
 /// Why a file could not be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -64,6 +70,12 @@ pub enum LoadError {
     /// The decoder thread failed.
     #[error("the decoder stopped unexpectedly")]
     Decoder,
+    /// The encoding requested is not supported.
+    #[error("unknown encoding {name}")]
+    UnknownEncoding {
+        /// The encoding's name.
+        name: &'static str,
+    },
 }
 
 impl LoadError {
@@ -120,21 +132,101 @@ pub async fn load(
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<LoadedFile, LoadError> {
-    let limit = Limit { path, max_size };
-    for _attempt in 0..2 {
+    let options = LoadOptions {
+        max_size,
+        ..LoadOptions::default()
+    };
+    load_with(env, path, &options, progress, cancel).await
+}
+
+/// How [`load_with`] reads a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// The largest file read, in bytes (`[files] max_file_size_mib`).
+    pub max_size: u64,
+    /// The largest file whose contents are hashed for its fingerprint
+    /// (`[files] hash_limit_mib`).
+    pub hash_limit: u64,
+    /// How the bytes are decoded.
+    pub decode: DecodeOptions,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            max_size: DEFAULT_MAX_FILE_SIZE,
+            hash_limit: DEFAULT_HASH_LIMIT,
+            decode: DecodeOptions::default(),
+        }
+    }
+}
+
+/// Converts a modification time to the core's form: nanoseconds since the Unix epoch.
+#[must_use]
+pub fn modified_nanos(time: Option<SystemTime>) -> Option<i128> {
+    let time = time?;
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).ok(),
+        Err(before) => i128::try_from(before.duration().as_nanos())
+            .ok()
+            .map(|n| -n),
+    }
+}
+
+/// Reads and decodes a file as [`load`] does, with options for decoding and fingerprints.
+///
+/// # Errors
+///
+/// As for [`load`], and [`LoadError::UnknownEncoding`] for an encoding the service does not
+/// support.
+pub async fn load_with(
+    env: &EnvHandle,
+    path: &EnvPath,
+    options: &LoadOptions,
+    progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    cancel: &CancellationToken,
+) -> Result<LoadedFile, LoadError> {
+    let limit = Limit {
+        path,
+        max_size: options.max_size,
+    };
+    let mut decode = options.decode;
+    let mut attempts = 0;
+    while attempts < 2 {
         let before = stat_regular(env, path).await?;
         limit.check(before.size)?;
-        let (decoded, bytes) = read_once(env, limit, before.size, progress, cancel).await?;
+        let hash = before.size <= options.hash_limit;
+        let (decoded, hash, bytes) =
+            read_once(env, limit, before.size, decode, hash, progress, cancel).await?;
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
+            Err(DecodeError::MalformedUtf16) if !decode.ignore_bom => {
+                // As Vim tries the next of its 'fileencodings'.
+                tracing::debug!(path = %path, "malformed UTF-16; reading without the BOM");
+                decode.ignore_bom = true;
+                continue;
+            }
+            Err(DecodeError::MalformedUtf16) => return Err(LoadError::Decoder),
+            Err(DecodeError::UnknownEncoding(name)) => {
+                return Err(LoadError::UnknownEncoding { name });
+            }
+        };
         let after = stat_regular(env, path).await?;
         if after.size == before.size && after.modified == before.modified {
             let mut metadata = decoded.metadata;
             metadata.read_only = after.read_only;
+            metadata.fingerprint = Some(Fingerprint {
+                size: after.size,
+                modified: modified_nanos(after.modified),
+                hash,
+            });
             return Ok(LoadedFile {
                 text: decoded.text,
                 metadata,
                 bytes,
             });
         }
+        attempts += 1;
         tracing::debug!(path = %path, "file changed while being read; reading it again");
     }
     Err(LoadError::KeptChanging { path: path.clone() })
@@ -175,21 +267,30 @@ impl Limit<'_> {
     }
 }
 
+/// What one read produced: the decoded file, the hash of its bytes, and their number.
+type ReadOutcome = (Result<Decoded, DecodeError>, Option<[u8; 32]>, u64);
+
 async fn read_once(
     env: &EnvHandle,
     limit: Limit<'_>,
     size: u64,
+    options: DecodeOptions,
+    hash: bool,
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     cancel: &CancellationToken,
-) -> Result<(Decoded, u64), LoadError> {
+) -> Result<ReadOutcome, LoadError> {
     let mut stream = env.read_stream(limit.path).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(DECODE_QUEUE);
     let decoder = tokio::task::spawn_blocking(move || {
-        let mut decoder = Decoder::new();
+        let mut decoder = Decoder::with_options(options);
+        let mut hasher = hash.then(blake3::Hasher::new);
         while let Some(chunk) = rx.blocking_recv() {
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(&chunk);
+            }
             decoder.push(&chunk);
         }
-        decoder.finish()
+        (decoder.finish(), hasher.map(|h| *h.finalize().as_bytes()))
     });
     let mut bytes = 0u64;
     let mut next_report = PROGRESS_STEP;
@@ -214,8 +315,8 @@ async fn read_once(
         }
     }
     drop(tx);
-    let decoded = decoder.await.map_err(|_| LoadError::Decoder)?;
-    Ok((decoded, bytes))
+    let (decoded, hash) = decoder.await.map_err(|_| LoadError::Decoder)?;
+    Ok((decoded, hash, bytes))
 }
 
 #[cfg(test)]

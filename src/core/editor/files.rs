@@ -1,0 +1,1443 @@
+//! Files: writing, editing another file, and changes made by others (`:help :w`, `:help :e`,
+//! `:help timestamp`, design §5.6).
+//!
+//! The core never touches a file: it asks the file service with effects and acts on its
+//! answers. A write remembers what follows it (`:wq` quits only after the write succeeded).
+//! A change made by someone else reloads an unmodified buffer when 'autoread' is set, and
+//! otherwise asks through the confirmation prompt, which every question the editor asks uses.
+
+use crate::core::buffer::{
+    Buffer, BufferId, Encoding, LineEnding, LoadState, Revision, SaveFormat,
+};
+use crate::core::edit::Mode;
+use crate::core::event::{
+    Effect, ExternalChange, LoadedFile, Overwrite, WriteFailure, WriteRequest, WrittenFile,
+};
+use crate::core::keymap::{Key, KeyInput};
+use crate::core::location::{EnvPath, Location};
+use crate::core::options::{OptionId, OptionValue};
+use crate::core::text::{ByteIdx, Edit, LineIdx, Text};
+
+use super::{Editor, MessageKind};
+
+/// Vim's default 'undoreload': a reload of a file with at most this many lines can be undone.
+const UNDO_RELOAD_LINES: usize = 10_000;
+
+/// What follows a successful write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterWrite {
+    /// Nothing.
+    Nothing,
+    /// Quit (`:wq`, `:x`, `ZZ`).
+    Quit {
+        /// Quit even with other modified buffers.
+        force: bool,
+    },
+}
+
+/// A write the file service is carrying out.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PendingWrite {
+    buffer: BufferId,
+    revision: Revision,
+    location: Location,
+    /// The buffer's own file, rather than another one (`:w {file}`).
+    own_file: bool,
+    format: SaveFormat,
+    /// The text was converted to another encoding (not for 'binary').
+    converted: bool,
+    lines: usize,
+    then: AfterWrite,
+}
+
+/// One answer to a [`Prompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptChoice {
+    /// The label, such as `Load File`.
+    pub label: String,
+    /// The key that picks it (lowercase).
+    pub key: char,
+}
+
+/// A question the editor asks, answered with one key (Vim's `confirm()` dialog).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    /// The question; it may span lines.
+    pub message: String,
+    /// The answers; the first is the default, also picked by `<Esc>` and `<CR>`.
+    pub choices: Vec<PromptChoice>,
+}
+
+impl Prompt {
+    /// The line of choices as Vim shows it: `[O]K, (L)oad File: `, the default in brackets.
+    #[must_use]
+    pub fn choices_line(&self) -> String {
+        let mut line = String::new();
+        for (i, choice) in self.choices.iter().enumerate() {
+            if i > 0 {
+                line.push_str(", ");
+            }
+            let (open, close) = if i == 0 { ('[', ']') } else { ('(', ')') };
+            let mut chars = choice.label.chars();
+            if let Some(first) = chars.next() {
+                line.push(open);
+                line.push(first);
+                line.push(close);
+                line.push_str(chars.as_str());
+            }
+        }
+        line.push_str(": ");
+        line
+    }
+}
+
+/// What the answer to the open prompt decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromptPurpose {
+    /// W11 and W12: keep the buffer, or load the file that changed.
+    FileChanged { buffer: BufferId },
+    /// E325: open without recovering, recover, or delete the recovery data.
+    Recovery { buffer: BufferId },
+    /// E325 while another vied edits the file: open read-only, edit anyway, or quit.
+    InUse { buffer: BufferId },
+}
+
+impl Editor {
+    /// Returns the open confirmation prompt, if any.
+    #[must_use]
+    pub fn prompt(&self) -> Option<&Prompt> {
+        self.prompt.as_ref().map(|(prompt, _)| prompt)
+    }
+
+    pub(super) fn ask(&mut self, prompt: Prompt, purpose: PromptPurpose) {
+        self.prompt = Some((prompt, purpose));
+        self.redraw = true;
+    }
+
+    /// Handles a key while a prompt is open.
+    pub(super) fn prompt_key(&mut self, key: KeyInput) {
+        let Some((prompt, purpose)) = self.prompt.take() else {
+            return;
+        };
+        let cancel = key == KeyInput::ctrl('c')
+            || (key.code() == Key::Esc && key.modifiers().is_empty())
+            || key.code() == Key::Enter;
+        let picked = if cancel {
+            Some(0)
+        } else {
+            match key.code() {
+                Key::Char(c) if !key.modifiers().ctrl && !key.modifiers().alt => {
+                    let c = c.to_lowercase().next().unwrap_or(c);
+                    prompt.choices.iter().position(|choice| choice.key == c)
+                }
+                _ => None,
+            }
+        };
+        let Some(picked) = picked else {
+            // Other keys do nothing; the question stays.
+            self.prompt = Some((prompt, purpose));
+            return;
+        };
+        self.redraw = true;
+        match purpose {
+            PromptPurpose::FileChanged { buffer } if picked == 1 => self.reload(buffer),
+            PromptPurpose::FileChanged { .. } => {}
+            PromptPurpose::Recovery { .. } | PromptPurpose::InUse { .. } => {
+                self.recovery_answer(purpose, picked);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Names.
+    // ---------------------------------------------------------------------------------------
+
+    /// Turns a file name typed in a command into a location: relative names are relative
+    /// to the directory vied started in, and `~/` is the home directory.
+    fn resolve_file(&mut self, name: &str) -> Option<Location> {
+        let (base, rest) = if name.starts_with('/') {
+            (Some(b"/".as_slice()), name)
+        } else if let Some(rest) = name.strip_prefix("~/") {
+            (self.home.as_ref().map(EnvPath::as_bytes), rest)
+        } else {
+            (self.cwd.as_ref().map(EnvPath::as_bytes), name)
+        };
+        let Some(base) = base else {
+            self.error(format!("vied: cannot tell where \"{name}\" is"));
+            return None;
+        };
+        match EnvPath::new(join_lexically(base, rest.as_bytes())) {
+            Ok(path) => Some(Location::local(path)),
+            Err(error) => {
+                self.error(format!("vied: {error}"));
+                None
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Writing.
+    // ---------------------------------------------------------------------------------------
+
+    /// How the current buffer's text becomes bytes, from its options (design §5.6).
+    fn save_format(&self) -> SaveFormat {
+        let context = self.option_context();
+        let flag = |id| self.options.flag(id, context);
+        let binary = flag(OptionId::Binary);
+        let eol = flag(OptionId::EndOfLine);
+        let fixeol = flag(OptionId::FixEndOfLine);
+        let line_ending = match self.options.get(OptionId::FileFormat, context) {
+            OptionValue::String(ff) if ff == "dos" => LineEnding::Dos,
+            _ => LineEnding::Unix,
+        };
+        let Some(buf) = self.current_buffer() else {
+            return SaveFormat::default();
+        };
+        // Vim tells a buffer with no lines (after `ggdG`), written as an empty file, from one
+        // with a single empty line, written as a line break. vied's text cannot: an empty
+        // buffer is written as the file it was read from while unchanged, and as an empty file
+        // once changed.
+        let final_newline = if buf.text().is_empty() {
+            eol && !buf.is_modified()
+                && buf.load_state() == LoadState::Loaded
+                && buf.file().end_of_line
+        } else {
+            eol || (fixeol && !binary)
+        };
+        SaveFormat {
+            encoding: buf.file().encoding,
+            bom: buf.file().bom,
+            line_ending,
+            final_newline,
+        }
+    }
+
+    /// `:w`, `:w!`, `:w {file}`, and the writes of `:wq` and `:x` (`:help :w`).
+    pub(super) fn write_command(&mut self, force: bool, file: Option<&str>, then: AfterWrite) {
+        if self.pending_write.is_some() {
+            self.error("vied: a file is being written; try again");
+            return;
+        }
+        let buffer = self.window.buffer();
+        let target = match file {
+            Some(name) => match self.resolve_file(name) {
+                Some(location) => Some(location),
+                None => return,
+            },
+            None => None,
+        };
+        let Some(buf) = self.buffers.get(buffer) else {
+            return;
+        };
+        let had_name = buf.location().is_some();
+        let target = match (target, buf.location()) {
+            (Some(target), _) => target,
+            (None, Some(own)) => own.clone(),
+            (None, None) => {
+                self.error("E32: No file name");
+                return;
+            }
+        };
+        let own_file = !had_name || buf.location() == Some(&target);
+        let name = buf.display_name();
+        let overwrite = if force {
+            Overwrite::Always
+        } else if !own_file || !had_name {
+            Overwrite::Never
+        } else {
+            // As Vim does, a change already reported (and kept with "OK") does not warn again.
+            Overwrite::IfUnchanged(buf.seen_fingerprint())
+        };
+        if own_file {
+            if self.flag_option(OptionId::ReadOnly) && !force {
+                self.error("E45: 'readonly' option is set (add ! to override)");
+                return;
+            }
+            match buf.load_state() {
+                LoadState::Loading { .. } | LoadState::NotLoaded => {
+                    self.error(format!("vied: \"{name}\" is still being read"));
+                    return;
+                }
+                LoadState::Failed if !force => {
+                    self.error(format!(
+                        "vied: \"{name}\" could not be read; add ! to overwrite it"
+                    ));
+                    return;
+                }
+                LoadState::Failed | LoadState::Loaded | LoadState::New | LoadState::NoFile => {}
+            }
+        }
+        if !had_name {
+            // 'cpoptions' F: writing a buffer without a name gives it one.
+            if let Some(buf) = self.buffers.get_mut(buffer) {
+                buf.set_location(target.clone());
+            }
+            self.update_file_registers();
+        }
+        let format = self.save_format();
+        let converted = format.encoding != Encoding::Utf8 && !self.flag_option(OptionId::Binary);
+        let Some(buf) = self.buffers.get(buffer) else {
+            return;
+        };
+        let text = buf.text().clone();
+        let lines = if text.is_empty() && !format.final_newline {
+            0
+        } else {
+            text.len_lines()
+        };
+        let revision = buf.revision();
+        let request = WriteRequest {
+            buffer,
+            location: target.clone(),
+            text,
+            revision,
+            format,
+            overwrite,
+            skip_listed: buf.is_skip_listed(),
+        };
+        self.effects.push(Effect::WriteFile(Box::new(request)));
+        self.pending_write = Some(PendingWrite {
+            buffer,
+            revision,
+            location: target,
+            own_file,
+            format,
+            converted,
+            lines,
+            then,
+        });
+    }
+
+    /// `:wq`, `:x`, and `ZZ`: writes, then quits once the write succeeded.
+    pub(super) fn write_quit_command(&mut self, force: bool, file: Option<&str>, xit: bool) {
+        let modified = self.current_buffer().is_some_and(|b| b.is_modified());
+        if xit && !modified {
+            self.quit(force);
+            return;
+        }
+        self.write_command(force, file, AfterWrite::Quit { force });
+    }
+
+    /// Handles the file service's answer to a write.
+    pub(super) fn file_written(
+        &mut self,
+        buffer: BufferId,
+        revision: Revision,
+        location: &Location,
+        result: Result<WrittenFile, WriteFailure>,
+    ) {
+        let Some(pending) = self
+            .pending_write
+            .take_if(|p| p.buffer == buffer && p.revision == revision && p.location == *location)
+        else {
+            return;
+        };
+        let name = location.to_string();
+        let written = match result {
+            Ok(written) => written,
+            Err(failure) => {
+                self.write_failed(&name, &failure);
+                return;
+            }
+        };
+        if pending.own_file
+            && let Some(buf) = self.buffers.get_mut(buffer)
+        {
+            let mut file = *buf.file();
+            file.fingerprint = Some(written.fingerprint);
+            file.read_only = written.read_only;
+            buf.set_file(file);
+            // Vim resets 'readonly' once the file was written, as with `:w!`.
+            let _ = buf
+                .options_mut()
+                .set(OptionId::ReadOnly, OptionValue::Bool(false));
+            if buf.revision() == revision {
+                buf.undo_tree_mut().mark_saved();
+            }
+            let saved = !buf.is_modified();
+            let was_new = matches!(buf.load_state(), LoadState::New | LoadState::NoFile);
+            if was_new {
+                buf.set_load_state(LoadState::Loaded);
+                self.effects.push(Effect::WatchFile {
+                    buffer,
+                    location: location.clone(),
+                });
+            }
+            if saved {
+                self.remove_recovery(buffer);
+            }
+        }
+        let mut text = format!("\"{name}\"");
+        if written.created {
+            text.push_str(" [New]");
+        }
+        if pending.converted {
+            text.push_str(" [converted]");
+        }
+        if pending.format.line_ending == LineEnding::Dos {
+            text.push_str(" [dos]");
+        }
+        if !pending.format.final_newline && pending.lines > 0 {
+            text.push_str(" [noeol]");
+        }
+        text.push_str(&format!(" {}L, {}B written", pending.lines, written.bytes));
+        self.info(text);
+        self.redraw = true;
+        if let AfterWrite::Quit { force } = pending.then {
+            self.quit(force);
+        }
+    }
+
+    fn write_failed(&mut self, name: &str, failure: &WriteFailure) {
+        let text = match failure {
+            WriteFailure::Changed => {
+                "WARNING: The file has been changed since reading it!!! (add ! to override)"
+                    .to_string()
+            }
+            WriteFailure::Created => format!(
+                "W13: Warning: File \"{name}\" has been created after editing started \
+                 (add ! to override)"
+            ),
+            WriteFailure::Exists => "E13: File exists (add ! to override)".to_string(),
+            WriteFailure::Unencodable { line } => format!(
+                "E513: Write error, conversion failed in line {line} \
+                 (use :w ++enc=utf-8 to override)"
+            ),
+            WriteFailure::PermissionDenied { detail } => {
+                format!("\"{name}\" E212: Can't open file for writing: {detail}")
+            }
+            WriteFailure::StorageFull { detail } => {
+                format!("E514: Write error (file system full?): {detail}")
+            }
+            WriteFailure::Busy => "vied: the file service is busy; try again".to_string(),
+            WriteFailure::Other { detail } => format!("vied: could not write \"{name}\": {detail}"),
+        };
+        self.set_message(MessageKind::Error, text);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Changes made by others.
+    // ---------------------------------------------------------------------------------------
+
+    /// Returns `true` when a question about the file may be asked: in Normal mode, with no
+    /// command partly typed and no keys queued. Otherwise keys typed for something else could
+    /// answer it (Vim checks at the same times).
+    fn ready_for_check(&self) -> bool {
+        self.mode == Mode::Normal
+            && self.insert.is_none()
+            && self.prompt.is_none()
+            && self.clipboard_wait.is_none()
+            && self.pending_keys().is_empty()
+            && !self.typeahead.has_stuffed()
+    }
+
+    /// Runs a check that waited for Normal mode.
+    pub(super) fn run_wanted_check(&mut self) {
+        if self.check_wanted && self.ready_for_check() {
+            self.check_wanted = false;
+            self.check_current_file();
+        }
+    }
+
+    /// Asks the file service whether the current buffer's file changed (`:checktime`), when
+    /// the terminal regains focus or the watcher saw activity; outside Normal mode, once the
+    /// editor is back in it.
+    pub(super) fn check_current_file(&mut self) {
+        let buffer = self.window.buffer();
+        if self
+            .pending_write
+            .as_ref()
+            .is_some_and(|p| p.buffer == buffer)
+        {
+            return;
+        }
+        if !self.ready_for_check() {
+            self.check_wanted = true;
+            return;
+        }
+        let Some(buf) = self.buffers.get(buffer) else {
+            return;
+        };
+        if buf.load_state() != LoadState::Loaded || self.reloading.contains(&buffer) {
+            return;
+        }
+        let (Some(location), Some(expected)) = (buf.location(), buf.seen_fingerprint()) else {
+            return;
+        };
+        self.effects.push(Effect::CheckFile {
+            buffer,
+            location: location.clone(),
+            expected,
+        });
+    }
+
+    /// The watcher saw activity on a buffer's file.
+    pub(super) fn file_touched(&mut self, buffer: BufferId) {
+        // Other buffers are checked when they are shown again (M2.9).
+        if buffer == self.window.buffer() {
+            self.check_current_file();
+        }
+    }
+
+    /// Acts on a change to a buffer's file (`:help timestamp`, W11, W12, E211).
+    pub(super) fn file_changed(&mut self, buffer: BufferId, change: ExternalChange) {
+        if self
+            .pending_write
+            .as_ref()
+            .is_some_and(|p| p.buffer == buffer)
+            || self.reloading.contains(&buffer)
+        {
+            return;
+        }
+        if !self.ready_for_check() {
+            // Nothing is recorded, so the check made later finds the same change.
+            self.check_wanted = buffer == self.window.buffer();
+            return;
+        }
+        let autoread = self.flag_option(OptionId::AutoRead);
+        let Some(buf) = self.buffers.get_mut(buffer) else {
+            return;
+        };
+        let name = buf.display_name();
+        let modified = buf.is_modified();
+        match change {
+            // Only the time changed: the next check compares with the new time.
+            ExternalChange::Touched(now) => buf.set_seen(Some(now)),
+            ExternalChange::Deleted => {
+                if buf.seen_fingerprint().is_none() {
+                    return;
+                }
+                let mut file = *buf.file();
+                file.fingerprint = None;
+                buf.set_file(file);
+                buf.set_seen(None);
+                self.error(format!("E211: File \"{name}\" no longer available"));
+            }
+            ExternalChange::Changed(now) => {
+                // A check that raced with our own write sees what we wrote.
+                if buf.file().fingerprint == Some(now) || buf.seen_fingerprint() == Some(now) {
+                    return;
+                }
+                buf.set_seen(Some(now));
+                if !modified && autoread {
+                    self.reload(buffer);
+                    return;
+                }
+                let (message, tag) = if modified {
+                    (
+                        format!(
+                            "W12: Warning: File \"{name}\" has changed and the buffer was \
+                             changed in vied as well"
+                        ),
+                        "W12",
+                    )
+                } else {
+                    (
+                        format!("W11: Warning: File \"{name}\" has changed since editing started"),
+                        "W11",
+                    )
+                };
+                let choices = vec![
+                    PromptChoice {
+                        label: "OK".into(),
+                        key: 'o',
+                    },
+                    PromptChoice {
+                        label: "Load File".into(),
+                        key: 'l',
+                    },
+                ];
+                self.ask(
+                    Prompt {
+                        message: format!("{message}\nSee \":help {tag}\" for more info."),
+                        choices,
+                    },
+                    PromptPurpose::FileChanged { buffer },
+                );
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Reading again.
+    // ---------------------------------------------------------------------------------------
+
+    /// Reads a buffer's file again, replacing its text (`:e!`, a change with 'autoread',
+    /// "Load File").
+    pub(super) fn reload(&mut self, buffer: BufferId) {
+        let Some(buf) = self.buffers.get(buffer) else {
+            return;
+        };
+        let Some(location) = buf.location().cloned() else {
+            return;
+        };
+        if buf.load_state() != LoadState::Loaded {
+            // Nothing was read: read it as the first time.
+            if let Some(buf) = self.buffers.get_mut(buffer) {
+                buf.unload();
+            }
+            if let Some(effect) = self.start_load(buffer) {
+                self.effects.push(effect);
+            }
+            return;
+        }
+        if !self.reloading.contains(&buffer) {
+            self.reloading.push(buffer);
+        }
+        self.effects.push(Effect::LoadFile {
+            buffer,
+            location,
+            binary: self.binary_all,
+        });
+    }
+
+    /// Replaces a buffer's text with its file read again. In the current buffer, a file of up
+    /// to 10,000 lines replaces the text as one undo step (Vim's 'undoreload'); otherwise the
+    /// history starts again. The cursor stays on its line (`:help :edit!`).
+    pub(super) fn reloaded(&mut self, buffer: BufferId, file: LoadedFile) {
+        let now = self.clock.now();
+        let current = buffer == self.window.buffer();
+        let cursor_line = self.window.cursor().line;
+        if current {
+            self.leave_visual_quietly();
+            self.insert = None;
+            self.mode = Mode::Normal;
+        }
+        let undoable = current && file.text.len_lines() <= UNDO_RELOAD_LINES;
+        let Some(buf) = self.buffers.get(buffer) else {
+            return;
+        };
+        if undoable {
+            let old_len = buf.text().len_bytes();
+            if *buf.text() != file.text {
+                self.commit_undo();
+                let replace = Edit::new(ByteIdx::ZERO..ByteIdx::new(old_len), file.text.contents());
+                let _ = self.apply_edits(vec![replace]);
+                self.commit_undo();
+            }
+            if let Some(buf) = self.buffers.get_mut(buffer) {
+                buf.set_file(file.metadata);
+                buf.undo_tree_mut().mark_saved();
+            }
+        } else if let Some(buf) = self.buffers.get_mut(buffer) {
+            buf.set_loaded(file.text, file.metadata, now);
+            if current {
+                self.line_undo = None;
+            }
+        }
+        if current {
+            let last = self.text().map_or(LineIdx::ZERO, Text::last_line);
+            let sol = self.startofline();
+            self.move_to_line(cursor_line.min(last), sol);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Editing another file.
+    // ---------------------------------------------------------------------------------------
+
+    /// `:e`, `:e!`, `:e {file}`, and `:e! {file}` (`:help :edit`).
+    pub(super) fn edit_command(&mut self, force: bool, file: Option<&str>) {
+        let current = self.window.buffer();
+        let target = match file {
+            Some(name) => match self.resolve_file(name) {
+                Some(location) => Some(location),
+                None => return,
+            },
+            None => None,
+        };
+        let Some(buf) = self.buffers.get(current) else {
+            return;
+        };
+        let modified = buf.is_modified();
+        let same = target.is_none() || target.as_ref() == buf.location();
+        if same {
+            if buf.location().is_none() {
+                self.error("E32: No file name");
+                return;
+            }
+            if modified && !force {
+                self.error("E37: No write since last change (add ! to override)");
+                return;
+            }
+            self.reload(current);
+            return;
+        }
+        // With 'hidden' the buffer left behind keeps its text and changes, even after `:e!`
+        // (Vim's buf_hide()); without it, the changes need `!` and are dropped.
+        let hidden = self.flag_option(OptionId::Hidden);
+        if modified && !force && !hidden {
+            self.error("E37: No write since last change (add ! to override)");
+            return;
+        }
+        let Some(target) = target else {
+            return;
+        };
+        let existing = self
+            .buffers
+            .iter()
+            .find(|(_, b)| b.location() == Some(&target))
+            .map(|(id, _)| id);
+        let next = existing.unwrap_or_else(|| {
+            self.buffers
+                .insert_with_key(|id| Buffer::new(id, Some(target)))
+        });
+        // Vim's do_ecmd(): `<C-o>` returns to where the cursor was.
+        self.set_pcmark();
+        if let Some(old) = self.buffers.get_mut(current) {
+            if hidden && (old.location().is_some() || modified) {
+                // Hidden: kept as it is, and checked for changes when shown again.
+            } else if old.location().is_some() {
+                // Unloaded: read again when it is shown. Its changes are discarded.
+                old.unload();
+                self.effects.push(Effect::UnwatchFile { buffer: current });
+                self.reloading.retain(|b| *b != current);
+                self.remove_recovery(current);
+            } else {
+                self.buffers.remove(current);
+            }
+        }
+        self.leave_visual_quietly();
+        self.insert = None;
+        self.mode = Mode::Normal;
+        self.line_undo = None;
+        self.pcmark = None;
+        self.window.set_buffer(next);
+        self.update_file_registers();
+        match self.start_load(next) {
+            Some(effect) => self.effects.push(effect),
+            None => self.check_current_file(),
+        }
+        self.redraw = true;
+    }
+
+    /// Shows W10 when a read-only buffer is first changed (`:help W10`).
+    pub(super) fn warn_if_readonly(&mut self) {
+        if !self.flag_option(OptionId::ReadOnly) {
+            return;
+        }
+        let buffer = self.window.buffer();
+        if self
+            .buffers
+            .get_mut(buffer)
+            .is_some_and(Buffer::warn_readonly_once)
+        {
+            self.info("W10: Warning: Changing a readonly file");
+        }
+    }
+}
+
+/// Joins a relative name to a directory, dropping `.` components and repeated slashes, so that
+/// one file has one name. `..` is kept: after a symbolic link it leads to the parent of the
+/// link's target, which only the file system knows.
+fn join_lexically(base: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(base.len() + name.len() + 1);
+    for component in base
+        .split(|&b| b == b'/')
+        .chain(name.split(|&b| b == b'/'))
+        .filter(|c| !c.is_empty() && *c != b".")
+    {
+        path.push(b'/');
+        path.extend_from_slice(component);
+    }
+    if path.is_empty() {
+        path.push(b'/');
+    }
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::core::buffer::{FileMetadata, Fingerprint};
+    use crate::core::clock::ManualClock;
+    use crate::core::editor::tests::keys;
+    use crate::core::editor::{EditorConfig, Effect, Message};
+    use crate::core::event::{
+        Event, ExitStatus, LoadFailure, LoadFailureKind, ServiceMessage, TerminalEvent,
+    };
+    use crate::core::options::OptionStore;
+
+    const PATH: &str = "/test/file.txt";
+
+    fn fingerprint(n: u8) -> Fingerprint {
+        Fingerprint {
+            size: u64::from(n),
+            modified: Some(i128::from(n)),
+            hash: Some([n; 32]),
+        }
+    }
+
+    fn metadata() -> FileMetadata {
+        FileMetadata {
+            end_of_line: true,
+            fingerprint: Some(fingerprint(1)),
+            ..FileMetadata::default()
+        }
+    }
+
+    fn config() -> EditorConfig {
+        EditorConfig {
+            cwd: Some(EnvPath::new("/test").expect("path")),
+            home: Some(EnvPath::new("/home/u").expect("path")),
+            ..EditorConfig::default()
+        }
+    }
+
+    fn nohidden() -> EditorConfig {
+        let mut options = OptionStore::default();
+        let _ = options
+            .set_global(OptionId::Hidden, OptionValue::Bool(false))
+            .expect("a flag");
+        EditorConfig {
+            options,
+            ..config()
+        }
+    }
+
+    fn without_autoread() -> EditorConfig {
+        let mut options = OptionStore::default();
+        let _ = options
+            .set_global(OptionId::AutoRead, OptionValue::Bool(false))
+            .expect("a flag");
+        EditorConfig {
+            options,
+            ..config()
+        }
+    }
+
+    fn location(path: &str) -> Location {
+        Location::local(EnvPath::new(path).expect("path"))
+    }
+
+    fn loaded(text: &str, metadata: FileMetadata) -> ServiceMessage {
+        ServiceMessage::FileLoaded {
+            buffer: BufferId::default(),
+            result: Ok(LoadedFile {
+                text: Text::from(text),
+                metadata,
+                bytes: u64::try_from(text.len()).expect("small"),
+            }),
+        }
+    }
+
+    /// Sends a file's contents to the buffer that `effects` asked to read.
+    fn answer_load(editor: &mut Editor, effects: &[Effect], text: &str, metadata: FileMetadata) {
+        let buffer = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::LoadFile { buffer, .. } => Some(*buffer),
+                _ => None,
+            })
+            .expect("a file is read");
+        let ServiceMessage::FileLoaded { result, .. } = loaded(text, metadata) else {
+            unreachable!("loaded() builds FileLoaded");
+        };
+        let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
+            buffer,
+            result,
+        }));
+    }
+
+    fn open_with(config: EditorConfig, text: &str, metadata: FileMetadata) -> Editor {
+        let mut editor = Editor::new(config, Arc::new(ManualClock::default()));
+        let effects = editor.open(vec![location(PATH)]);
+        answer_load(&mut editor, &effects, text, metadata);
+        editor
+    }
+
+    fn open(text: &str) -> Editor {
+        open_with(config(), text, metadata())
+    }
+
+    fn write_request(effects: &[Effect]) -> Option<WriteRequest> {
+        effects.iter().find_map(|e| match e {
+            Effect::WriteFile(request) => Some((**request).clone()),
+            _ => None,
+        })
+    }
+
+    fn answer_write(
+        editor: &mut Editor,
+        request: &WriteRequest,
+        result: Result<WrittenFile, WriteFailure>,
+    ) -> Vec<Effect> {
+        editor.handle(Event::Service(ServiceMessage::FileWritten {
+            buffer: request.buffer,
+            revision: request.revision,
+            location: request.location.clone(),
+            result,
+        }))
+    }
+
+    fn written(bytes: u64, created: bool) -> Result<WrittenFile, WriteFailure> {
+        Ok(WrittenFile {
+            fingerprint: fingerprint(2),
+            bytes,
+            created,
+            read_only: false,
+        })
+    }
+
+    fn changed(editor: &mut Editor, change: ExternalChange) -> Vec<Effect> {
+        let buffer = editor.window().buffer();
+        editor.handle(Event::Service(ServiceMessage::FileChanged {
+            buffer,
+            change,
+        }))
+    }
+
+    fn focus(editor: &mut Editor) -> Vec<Effect> {
+        editor.handle(Event::Terminal(TerminalEvent::FocusGained))
+    }
+
+    fn message(editor: &Editor) -> &str {
+        editor.message().map_or("", |m| m.text())
+    }
+
+    fn text(editor: &Editor) -> String {
+        editor
+            .current_buffer()
+            .map(|b| b.text().contents())
+            .unwrap_or_default()
+    }
+
+    fn modified(editor: &Editor) -> bool {
+        editor.current_buffer().is_some_and(Buffer::is_modified)
+    }
+
+    fn flag(editor: &Editor, id: OptionId) -> bool {
+        editor.options().flag(id, editor.option_context())
+    }
+
+    fn checked(effects: &[Effect]) -> Option<Fingerprint> {
+        effects.iter().find_map(|e| match e {
+            Effect::CheckFile { expected, .. } => Some(*expected),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn w_writes_the_file_and_marks_the_buffer_saved() {
+        let mut editor = open("one\ntwo");
+        let _ = keys(&mut editor, "x");
+        let request = write_request(&keys(&mut editor, ":w<CR>")).expect("a write");
+        assert_eq!(request.location, location(PATH));
+        assert_eq!(request.text.contents(), "ne\ntwo");
+        assert_eq!(
+            request.overwrite,
+            Overwrite::IfUnchanged(Some(fingerprint(1)))
+        );
+        assert_eq!(
+            request.format,
+            SaveFormat {
+                encoding: Encoding::Utf8,
+                bom: false,
+                line_ending: LineEnding::Unix,
+                final_newline: true,
+            }
+        );
+        assert!(
+            modified(&editor),
+            "saved only once the file service answers"
+        );
+        let _ = answer_write(&mut editor, &request, written(7, false));
+        assert_eq!(message(&editor), "\"/test/file.txt\" 2L, 7B written");
+        assert!(!modified(&editor));
+        // Later checks compare with the file as written.
+        assert_eq!(checked(&focus(&mut editor)), Some(fingerprint(2)));
+    }
+
+    #[test]
+    fn a_change_made_while_writing_keeps_the_buffer_modified() {
+        let mut editor = open("one\ntwo");
+        let request = write_request(&keys(&mut editor, "x:w<CR>")).expect("a write");
+        let _ = keys(&mut editor, "x");
+        let _ = answer_write(&mut editor, &request, written(6, false));
+        assert!(modified(&editor));
+    }
+
+    #[test]
+    fn a_second_write_waits_for_the_first() {
+        let mut editor = open("one");
+        let first = write_request(&keys(&mut editor, ":w<CR>")).expect("a write");
+        assert_eq!(write_request(&keys(&mut editor, ":w<CR>")), None);
+        assert!(message(&editor).contains("being written"));
+        let _ = answer_write(&mut editor, &first, written(4, false));
+        assert!(write_request(&keys(&mut editor, ":w<CR>")).is_some());
+    }
+
+    #[test]
+    fn an_answer_for_another_revision_is_ignored() {
+        let mut editor = open("one");
+        let mut request = write_request(&keys(&mut editor, "x:w<CR>")).expect("a write");
+        request.revision = request.revision.next();
+        let _ = answer_write(&mut editor, &request, written(3, false));
+        assert!(modified(&editor));
+        assert!(!message(&editor).contains("written"));
+    }
+
+    #[test]
+    fn w_without_a_name_fails_with_e32_and_w_name_names_the_buffer() {
+        let mut editor = Editor::new(config(), Arc::new(ManualClock::default()));
+        let effects = keys(&mut editor, "ihello<Esc>:w<CR>");
+        assert_eq!(write_request(&effects), None);
+        assert_eq!(message(&editor), "E32: No file name");
+        let request = write_request(&keys(&mut editor, ":w ./new.txt<CR>")).expect("a write");
+        assert_eq!(request.location, location("/test/new.txt"));
+        assert_eq!(request.overwrite, Overwrite::Never);
+        let effects = answer_write(&mut editor, &request, written(6, true));
+        assert_eq!(message(&editor), "\"/test/new.txt\" [New] 1L, 6B written");
+        assert_eq!(
+            editor.current_buffer().and_then(Buffer::location),
+            Some(&location("/test/new.txt"))
+        );
+        assert!(!modified(&editor));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::WatchFile { .. }))
+        );
+        assert_eq!(
+            editor.current_buffer().map(Buffer::load_state),
+            Some(LoadState::Loaded)
+        );
+    }
+
+    #[test]
+    fn w_to_another_file_keeps_the_buffer_and_refuses_to_overwrite() {
+        let mut editor = open("one");
+        let request = write_request(&keys(&mut editor, "x:w ~/other.txt<CR>")).expect("a write");
+        assert_eq!(request.location, location("/home/u/other.txt"));
+        assert_eq!(request.overwrite, Overwrite::Never);
+        let _ = answer_write(&mut editor, &request, Err(WriteFailure::Exists));
+        assert_eq!(message(&editor), "E13: File exists (add ! to override)");
+        let request = write_request(&keys(&mut editor, ":w! ~/other.txt<CR>")).expect("a write");
+        assert_eq!(request.overwrite, Overwrite::Always);
+        let _ = answer_write(&mut editor, &request, written(3, false));
+        assert!(modified(&editor), "the buffer's own file was not written");
+        assert_eq!(
+            editor.current_buffer().and_then(Buffer::location),
+            Some(&location(PATH))
+        );
+    }
+
+    #[test]
+    fn readonly_buffers_warn_on_change_and_need_a_bang_to_write() {
+        let config = EditorConfig {
+            read_only: true,
+            ..config()
+        };
+        let mut editor = open_with(config, "one", metadata());
+        assert_eq!(message(&editor), "\"/test/file.txt\" [readonly] 1L, 3B");
+        let _ = keys(&mut editor, "x");
+        assert_eq!(message(&editor), "W10: Warning: Changing a readonly file");
+        let effects = keys(&mut editor, ":wq<CR>");
+        assert_eq!(write_request(&effects), None);
+        assert_eq!(
+            message(&editor),
+            "E45: 'readonly' option is set (add ! to override)"
+        );
+        assert_eq!(editor.exit_status(), None);
+        let request = write_request(&keys(&mut editor, ":w!<CR>")).expect("a write");
+        assert_eq!(request.overwrite, Overwrite::Always);
+        let _ = answer_write(&mut editor, &request, written(3, false));
+        assert!(
+            !flag(&editor, OptionId::ReadOnly),
+            "as in Vim, writing resets 'readonly'"
+        );
+    }
+
+    #[test]
+    fn insert_mode_in_a_readonly_buffer_warns_before_typing() {
+        let mut editor = open_with(
+            config(),
+            "one",
+            FileMetadata {
+                read_only: true,
+                ..metadata()
+            },
+        );
+        let _ = keys(&mut editor, "i");
+        assert_eq!(message(&editor), "W10: Warning: Changing a readonly file");
+        let _ = keys(&mut editor, "<Esc>:<Esc>x");
+        assert_ne!(
+            message(&editor),
+            "W10: Warning: Changing a readonly file",
+            "only once"
+        );
+    }
+
+    #[test]
+    fn wq_quits_only_after_the_write_succeeded() {
+        let mut editor = open("one");
+        let request = write_request(&keys(&mut editor, "x:wq<CR>")).expect("a write");
+        let effects = answer_write(&mut editor, &request, Err(WriteFailure::Changed));
+        assert!(!effects.contains(&Effect::Exit(ExitStatus::SUCCESS)));
+        assert_eq!(
+            message(&editor),
+            "WARNING: The file has been changed since reading it!!! (add ! to override)"
+        );
+        let request = write_request(&keys(&mut editor, ":wq!<CR>")).expect("a write");
+        assert_eq!(request.overwrite, Overwrite::Always);
+        let effects = answer_write(&mut editor, &request, written(3, false));
+        assert!(effects.contains(&Effect::Exit(ExitStatus::SUCCESS)));
+    }
+
+    #[test]
+    fn x_and_zz_write_only_a_modified_buffer() {
+        let mut editor = open("one");
+        let effects = keys(&mut editor, ":x<CR>");
+        assert_eq!(write_request(&effects), None);
+        assert!(effects.contains(&Effect::Exit(ExitStatus::SUCCESS)));
+
+        let mut editor = open("one");
+        let request = write_request(&keys(&mut editor, "xZZ")).expect("a write");
+        assert_eq!(editor.exit_status(), None);
+        let effects = answer_write(&mut editor, &request, written(3, false));
+        assert!(effects.contains(&Effect::Exit(ExitStatus::SUCCESS)));
+    }
+
+    #[test]
+    fn write_failures_are_reported_with_vims_messages() {
+        let cases = [
+            (
+                WriteFailure::Created,
+                "W13: Warning: File \"/test/file.txt\" has been created after editing started",
+            ),
+            (
+                WriteFailure::Unencodable { line: 3 },
+                "E513: Write error, conversion failed in line 3 (use :w ++enc=utf-8 to override)",
+            ),
+            (
+                WriteFailure::PermissionDenied {
+                    detail: "denied".into(),
+                },
+                "\"/test/file.txt\" E212: Can't open file for writing: denied",
+            ),
+            (
+                WriteFailure::StorageFull {
+                    detail: "full".into(),
+                },
+                "E514: Write error (file system full?): full",
+            ),
+            (
+                WriteFailure::Busy,
+                "vied: the file service is busy; try again",
+            ),
+        ];
+        let mut editor = open("one");
+        for (failure, expected) in cases {
+            let request = write_request(&keys(&mut editor, ":w<CR>")).expect("a write");
+            let _ = answer_write(&mut editor, &request, Err(failure));
+            assert!(
+                message(&editor).starts_with(expected),
+                "{}",
+                message(&editor)
+            );
+            assert_eq!(
+                editor.message().map(Message::kind),
+                Some(MessageKind::Error)
+            );
+        }
+    }
+
+    #[test]
+    fn a_binary_file_is_written_byte_for_byte() {
+        let binary = FileMetadata {
+            encoding: Encoding::Latin1,
+            binary: true,
+            end_of_line: false,
+            ..metadata()
+        };
+        let mut editor = open_with(config(), "a\0b", binary);
+        assert_eq!(
+            message(&editor),
+            "\"/test/file.txt\" [binary] [noeol] 1L, 3B"
+        );
+        assert!(flag(&editor, OptionId::Binary));
+        assert!(!flag(&editor, OptionId::FixEndOfLine));
+        assert!(!flag(&editor, OptionId::ExpandTab));
+        let request = write_request(&keys(&mut editor, ":w<CR>")).expect("a write");
+        assert_eq!(request.format.encoding, Encoding::Latin1);
+        assert!(!request.format.final_newline);
+        let _ = answer_write(&mut editor, &request, written(3, false));
+        assert_eq!(
+            message(&editor),
+            "\"/test/file.txt\" [noeol] 1L, 3B written"
+        );
+    }
+
+    #[test]
+    fn fixeol_adds_the_line_break_a_file_lacked() {
+        let noeol = FileMetadata {
+            end_of_line: false,
+            ..metadata()
+        };
+        let mut editor = open_with(config(), "one", noeol);
+        let request = write_request(&keys(&mut editor, ":w<CR>")).expect("a write");
+        assert!(request.format.final_newline);
+    }
+
+    #[test]
+    fn an_emptied_buffer_is_written_as_an_empty_file() {
+        let mut editor = open("one");
+        let request = write_request(&keys(&mut editor, "dd:w<CR>")).expect("a write");
+        assert!(!request.format.final_newline);
+        let _ = answer_write(&mut editor, &request, written(0, false));
+        assert_eq!(message(&editor), "\"/test/file.txt\" 0L, 0B written");
+        // A file of one empty line is written back as it was.
+        let mut editor = open("");
+        let request = write_request(&keys(&mut editor, ":w<CR>")).expect("a write");
+        assert!(request.format.final_newline);
+    }
+
+    #[test]
+    fn a_conversion_error_makes_the_buffer_readonly() {
+        let damaged = FileMetadata {
+            encoding: Encoding::Named("EUC-JP"),
+            conversion_error: true,
+            ..metadata()
+        };
+        let editor = open_with(config(), "a\u{fffd}", damaged);
+        assert_eq!(
+            message(&editor),
+            "\"/test/file.txt\" [readonly] [euc-jp] [CONVERSION ERROR] 1L, 4B"
+        );
+        assert!(flag(&editor, OptionId::ReadOnly));
+    }
+
+    #[test]
+    fn e_needs_a_bang_to_discard_changes() {
+        let mut editor = open_with(nohidden(), "one", metadata());
+        let effects = keys(&mut editor, "x:e<CR>");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::LoadFile { .. })));
+        assert_eq!(
+            message(&editor),
+            "E37: No write since last change (add ! to override)"
+        );
+        let effects = keys(&mut editor, ":e other.txt<CR>");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::LoadFile { .. })));
+        let mut scratch = Editor::new(config(), Arc::new(ManualClock::default()));
+        let _ = keys(&mut scratch, ":e<CR>");
+        assert_eq!(message(&scratch), "E32: No file name");
+    }
+
+    #[test]
+    fn e_bang_reloads_as_one_undo_step_and_keeps_the_cursor_line() {
+        // `:help :edit!`; checked against Vim 9.1: the cursor stays on its line, at the first
+        // non-blank with 'startofline', and `u` brings the discarded changes back.
+        let mut editor = open("a\n  b\nc");
+        let effects = keys(&mut editor, "jx:e!<CR>");
+        answer_load(&mut editor, &effects, "a\n  b\nc\nd", metadata());
+        assert_eq!(text(&editor), "a\n  b\nc\nd");
+        assert!(!modified(&editor));
+        let cursor = editor.window().cursor();
+        assert_eq!((cursor.line.get(), cursor.col.get()), (1, 2));
+        assert_eq!(message(&editor), "\"/test/file.txt\" 4L, 9B");
+        let _ = keys(&mut editor, "u");
+        assert_eq!(text(&editor), "a\n b\nc");
+        assert!(modified(&editor));
+    }
+
+    #[test]
+    fn a_reload_that_fails_keeps_the_text() {
+        let mut editor = open("one");
+        let effects = keys(&mut editor, "x:e!<CR>");
+        let buffer = editor.window().buffer();
+        assert!(effects.contains(&Effect::LoadFile {
+            buffer,
+            location: location(PATH),
+            binary: false,
+        }));
+        let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
+            buffer,
+            result: Err(LoadFailure {
+                kind: LoadFailureKind::NotFound,
+                detail: String::new(),
+            }),
+        }));
+        assert_eq!(text(&editor), "ne");
+        assert_eq!(
+            message(&editor),
+            "E211: File \"/test/file.txt\" no longer available"
+        );
+        assert_eq!(
+            editor.current_buffer().map(Buffer::load_state),
+            Some(LoadState::Loaded)
+        );
+    }
+
+    #[test]
+    fn with_hidden_e_file_keeps_the_changed_buffer() {
+        // Checked against Vim 9.1 with 'hidden': `:e` and `:e!` to another file both keep the
+        // changes of the buffer left behind.
+        let mut editor = open("one");
+        let first = editor.window().buffer();
+        let effects = keys(&mut editor, "x:e! other.txt<CR>");
+        assert!(!effects.contains(&Effect::UnwatchFile { buffer: first }));
+        let second = editor.window().buffer();
+        assert_ne!(first, second);
+        let _ = keys(&mut editor, ":q<CR>");
+        assert_eq!(
+            message(&editor),
+            "E162: No write since last change for buffer \"/test/file.txt\""
+        );
+        // Returning shows the kept text without reading the file again.
+        let effects = keys(&mut editor, ":e file.txt<CR>");
+        assert_eq!(editor.window().buffer(), first);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::LoadFile { .. })));
+        assert_eq!(checked(&effects), Some(fingerprint(1)));
+        assert_eq!(text(&editor), "ne");
+        assert!(modified(&editor));
+    }
+
+    #[test]
+    fn without_hidden_e_file_unloads_the_buffer_and_reads_the_other_file() {
+        let mut editor = open_with(nohidden(), "one", metadata());
+        let first = editor.window().buffer();
+        let effects = keys(&mut editor, ":e other.txt<CR>");
+        let second = editor.window().buffer();
+        assert_ne!(first, second);
+        assert!(effects.contains(&Effect::UnwatchFile { buffer: first }));
+        assert!(effects.contains(&Effect::LoadFile {
+            buffer: second,
+            location: location("/test/other.txt"),
+            binary: false,
+        }));
+        assert_eq!(
+            editor.buffer(first).map(Buffer::load_state),
+            Some(LoadState::NotLoaded)
+        );
+        // Returning reads the first file again, in its own buffer.
+        let effects = keys(&mut editor, ":e /test/./file.txt<CR>");
+        assert_eq!(editor.window().buffer(), first);
+        assert!(effects.contains(&Effect::LoadFile {
+            buffer: first,
+            location: location(PATH),
+            binary: false,
+        }));
+        // The answer for the abandoned second buffer changes nothing.
+        let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
+            buffer: second,
+            result: Ok(LoadedFile {
+                text: Text::from("late"),
+                metadata: metadata(),
+                bytes: 4,
+            }),
+        }));
+        assert_eq!(
+            editor.buffer(second).map(Buffer::load_state),
+            Some(LoadState::NotLoaded)
+        );
+    }
+
+    #[test]
+    fn with_autoread_a_changed_file_reloads_an_unmodified_buffer() {
+        let mut editor = open("one");
+        assert_eq!(checked(&focus(&mut editor)), Some(fingerprint(1)));
+        let effects = changed(&mut editor, ExternalChange::Changed(fingerprint(3)));
+        assert!(editor.prompt().is_none());
+        answer_load(&mut editor, &effects, "new", metadata());
+        assert_eq!(text(&editor), "new");
+        assert!(!modified(&editor));
+    }
+
+    #[test]
+    fn without_autoread_a_changed_file_asks_w11() {
+        let mut editor = open_with(without_autoread(), "one", metadata());
+        let _ = changed(&mut editor, ExternalChange::Changed(fingerprint(3)));
+        let prompt = editor.prompt().expect("a question");
+        assert!(prompt.message.starts_with(
+            "W11: Warning: File \"/test/file.txt\" has changed since editing started"
+        ));
+        assert_eq!(prompt.choices_line(), "[O]K, (L)oad File: ");
+        // Keys that are not answers change nothing.
+        let _ = keys(&mut editor, "x");
+        assert_eq!(text(&editor), "one");
+        assert!(editor.prompt().is_some());
+        let effects = keys(&mut editor, "L");
+        assert!(editor.prompt().is_none());
+        answer_load(&mut editor, &effects, "new", metadata());
+        assert_eq!(text(&editor), "new");
+    }
+
+    #[test]
+    fn ok_keeps_the_buffer_and_a_later_write_does_not_warn_again() {
+        let mut editor = open("one");
+        let _ = keys(&mut editor, "x");
+        let _ = changed(&mut editor, ExternalChange::Changed(fingerprint(3)));
+        let prompt = editor.prompt().expect("a question");
+        assert!(
+            prompt
+                .message
+                .starts_with("W12: Warning: File \"/test/file.txt\" has changed")
+        );
+        assert!(prompt.message.ends_with("See \":help W12\" for more info."));
+        let _ = keys(&mut editor, "<Esc>");
+        assert!(editor.prompt().is_none());
+        assert_eq!(text(&editor), "ne");
+        let request = write_request(&keys(&mut editor, ":w<CR>")).expect("a write");
+        assert_eq!(
+            request.overwrite,
+            Overwrite::IfUnchanged(Some(fingerprint(3)))
+        );
+    }
+
+    #[test]
+    fn a_deleted_file_is_reported_and_writing_it_again_checks_for_a_new_one() {
+        let mut editor = open("one");
+        let _ = changed(&mut editor, ExternalChange::Deleted);
+        assert_eq!(
+            message(&editor),
+            "E211: File \"/test/file.txt\" no longer available"
+        );
+        assert_eq!(checked(&focus(&mut editor)), None);
+        let request = write_request(&keys(&mut editor, ":w<CR>")).expect("a write");
+        assert_eq!(request.overwrite, Overwrite::IfUnchanged(None));
+    }
+
+    #[test]
+    fn a_touched_file_is_noted_silently() {
+        let mut editor = open("one");
+        let before = message(&editor).to_string();
+        let _ = changed(&mut editor, ExternalChange::Touched(fingerprint(4)));
+        assert!(editor.prompt().is_none());
+        assert_eq!(message(&editor), before);
+        assert_eq!(checked(&focus(&mut editor)), Some(fingerprint(4)));
+    }
+
+    #[test]
+    fn a_change_that_matches_our_write_is_ignored() {
+        let mut editor = open("one");
+        let request = write_request(&keys(&mut editor, "x:w<CR>")).expect("a write");
+        let _ = answer_write(&mut editor, &request, written(3, false));
+        let effects = changed(&mut editor, ExternalChange::Changed(fingerprint(2)));
+        assert!(effects.is_empty());
+        assert!(editor.prompt().is_none());
+    }
+
+    #[test]
+    fn checks_wait_for_normal_mode() {
+        let mut editor = open_with(without_autoread(), "one", metadata());
+        let _ = keys(&mut editor, "i");
+        assert_eq!(checked(&focus(&mut editor)), None);
+        // An answer that arrives during Insert mode waits too.
+        let _ = changed(&mut editor, ExternalChange::Changed(fingerprint(3)));
+        assert!(editor.prompt().is_none());
+        let _ = keys(&mut editor, "l");
+        let effects = keys(&mut editor, "<Esc>");
+        assert_eq!(text(&editor), "lone");
+        assert_eq!(checked(&effects), Some(fingerprint(1)));
+    }
+
+    #[test]
+    fn file_names_are_joined_without_dot_components() {
+        assert_eq!(join_lexically(b"/a/b", b"./c//d/."), b"/a/b/c/d");
+        assert_eq!(join_lexically(b"/", b"x"), b"/x");
+        assert_eq!(join_lexically(b"/a", b"../x"), b"/a/../x");
+        assert_eq!(join_lexically(b"/", b""), b"/");
+    }
+}

@@ -3,12 +3,12 @@
 //! The hook is installed before the terminal is taken over, so ratatui's own hook (installed by
 //! `ratatui::try_init`) runs first and restores the terminal, then this one runs. A panic inside
 //! a panic hook aborts the process, so the steps go from most to least important and from least
-//! to most risky: recovery snapshots (M1.12), turning off terminal modes, the crash report, then
+//! to most risky: recovery snapshots, turning off terminal modes, the crash report, then
 //! the backtrace, which allocates and reads debug information. The report's contents (the panic
 //! message and the recent log lines) are gathered only after the terminal is reset, because
 //! gathering them allocates. Every I/O error is ignored and locks are only tried, never waited
 //! for. Allocation failure aborts the process without running any hook; the edit journal
-//! (M1.12) protects edits in that case.
+//! protects edits in that case.
 //!
 //! Reports are text a user may print to a terminal, so every part of them is sanitized
 //! (AGENTS §11).
@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::logging::RecentLines;
 use crate::core::text::make_visible;
+use crate::persist::RecoveryRegistry;
 use crate::ui::sanitize_lines;
 
 /// What a crash report contains.
@@ -82,14 +83,17 @@ pub fn append_backtrace(path: &Path, backtrace: &str) -> std::io::Result<()> {
 
 /// Runs the hook's steps for one panic. Each step's failure is ignored so that the later steps,
 /// and finally `previous` (the panic hook that was installed before vied's), still run.
-/// `make_report` gathers the report's contents; it runs after the terminal is reset.
+/// `final_snapshots` writes recovery snapshots; `make_report` gathers the report's contents,
+/// after the terminal is reset.
 pub fn on_panic(
     dir: &Path,
+    final_snapshots: impl FnOnce(),
     make_report: impl FnOnce() -> CrashReport,
     reset_terminal: impl FnOnce(),
     previous: impl FnOnce(),
 ) {
-    // 1. Recovery snapshots arrive in M1.12.
+    // 1. Recovery snapshots: the user's edits come first.
+    final_snapshots();
     // 2. ratatui's hook restores raw mode and the alternate screen; the other modes are vied's.
     reset_terminal();
     // 3. The crash report.
@@ -104,7 +108,7 @@ pub fn on_panic(
 }
 
 /// Installs vied's panic hook. Call it before `ui::terminal::enter`.
-pub fn install(dir: PathBuf, recent: RecentLines) {
+pub fn install(dir: PathBuf, recent: RecentLines, registry: RecoveryRegistry) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let make_report = || CrashReport {
@@ -119,6 +123,10 @@ pub fn install(dir: PathBuf, recent: RecentLines) {
         };
         on_panic(
             &dir,
+            || {
+                // Only tries the registry's lock, and ignores every I/O error.
+                let _ = registry.write_final_snapshots();
+            },
             make_report,
             || {
                 let _ = crate::ui::terminal::disable_modes();
@@ -164,7 +172,7 @@ mod tests {
         let blocked = tmp.path().join("not-a-dir");
         std::fs::write(&blocked, b"")?;
         let mut previous_ran = false;
-        on_panic(&blocked, report, || {}, || previous_ran = true);
+        on_panic(&blocked, || {}, report, || {}, || previous_ran = true);
         assert!(previous_ran);
         Ok(())
     }
@@ -177,6 +185,7 @@ mod tests {
         let steps = std::cell::RefCell::new(Vec::new());
         on_panic(
             tmp.path(),
+            || steps.borrow_mut().push("snapshots"),
             || {
                 steps.borrow_mut().push("gather");
                 report()
@@ -184,7 +193,10 @@ mod tests {
             || steps.borrow_mut().push("reset"),
             || steps.borrow_mut().push("previous"),
         );
-        assert_eq!(steps.into_inner(), ["reset", "gather", "previous"]);
+        assert_eq!(
+            steps.into_inner(),
+            ["snapshots", "reset", "gather", "previous"]
+        );
         Ok(())
     }
 

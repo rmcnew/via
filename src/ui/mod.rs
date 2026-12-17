@@ -4,6 +4,7 @@
 //! services.
 
 mod input;
+pub mod osc52;
 mod render;
 mod sanitize;
 pub mod terminal;

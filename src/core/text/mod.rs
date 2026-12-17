@@ -1,11 +1,15 @@
-//! Text storage, coordinates, and display rules (design §5.1, §5.2).
+//! Text storage, coordinates, edits, and display rules (design §5.1–§5.3).
 
+mod change;
 mod coords;
 mod display;
 mod grapheme;
 mod layout;
 mod rope;
 
+pub use change::{
+    Bias, ChangeError, ChangeRecord, ChangeSet, Edit, ExternalEdit, Transaction, TransactionFault,
+};
 pub use coords::{ByteCol, ByteIdx, CharIdx, DisplayCol, LineIdx, Position};
 pub use display::{
     CellContent, DisplayCell, is_unprintable, layout_grapheme, make_visible, tab_width,

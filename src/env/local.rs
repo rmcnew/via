@@ -11,7 +11,8 @@ use tokio_util::io::ReaderStream;
 
 use super::{
     ByteStream, Child, ChildControl, CommandSpec, DirEntry, EnvError, EnvId, EnvOp, EnvPath,
-    Environment, FileKind, FileStat, ProcessStatus, RemoveKind, StdioSpec,
+    Environment, FileKind, FileStat, ProcessStatus, RemoveKind, StdioSpec, WriteOptions,
+    WriteReport,
 };
 
 /// Size of the chunks a local file is read in.
@@ -30,7 +31,7 @@ impl LocalEnv {
     }
 }
 
-fn kind_of(file_type: std::fs::FileType) -> FileKind {
+pub(super) fn kind_of(file_type: std::fs::FileType) -> FileKind {
     if file_type.is_file() {
         FileKind::File
     } else if file_type.is_dir() {
@@ -46,7 +47,7 @@ fn kind_of(file_type: std::fs::FileType) -> FileKind {
 /// no write permission bits, or if `access(2)` denies the user write access (ownership, ACLs, a
 /// read-only file system). The permission bits matter for root, whom `access(2)` lets write
 /// any file.
-fn is_read_only(mode: u32, writable: bool) -> bool {
+pub(super) fn is_read_only(mode: u32, writable: bool) -> bool {
     mode & 0o222 == 0 || !writable
 }
 
@@ -175,6 +176,15 @@ impl Environment for LocalEnv {
             result.map_err(|e| EnvError::io(EnvOp::Remove, Some(path), e))
         }
         .boxed()
+    }
+
+    fn write_stream<'a>(
+        &'a self,
+        path: &'a EnvPath,
+        data: ByteStream,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<WriteReport, EnvError>> {
+        super::local_write::write(path, data, options).boxed()
     }
 
     fn canonicalize<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<EnvPath, EnvError>> {

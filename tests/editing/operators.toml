@@ -1,0 +1,968 @@
+# Operators and their special cases (plan M1.6; :help operator, :help change.txt).
+
+# Delete (:help deleting).
+
+[[case]]
+name = "dw_deletes_to_the_next_word"
+help = "dw"
+before = "hello |world foo"
+keys = "dw"
+after = "hello |foo"
+registers = { '"' = "world ", "-" = "world " }
+
+[[case]]
+name = "dw_on_the_last_word_stops_at_the_line_end"
+help = "w"
+before = "one |two\nthree"
+keys = "dw"
+after = "one| \nthree"
+
+[[case]]
+name = "two_dw_on_the_last_word_deletes_into_the_next_line"
+help = "w"
+before = "one |two\nthree four"
+keys = "2dw"
+after = "one |four"
+
+[[case]]
+name = "dd_deletes_lines_into_register_one"
+help = "dd"
+before = "a\n|b\nc\nd\ne"
+keys = "3dd"
+after = "a\n|e"
+registers = { '"' = { text = "b\nc\nd\n", type = "V" }, "1" = "b\nc\nd\n" }
+message = "3 fewer lines"
+
+[[case]]
+name = "two_line_changes_are_not_reported"
+help = "'report'"
+before = "a\n|b\nc\nd"
+keys = "2dd"
+after = "a\n|d"
+message = "\"/test/file.txt\" 4L, 7B"
+
+[[case]]
+name = "dd_on_the_last_line_moves_up"
+help = "dd"
+before = "a\n  b\n|c"
+keys = "dd"
+after = "a\n  |b"
+
+[[case]]
+name = "dd_with_a_count_past_the_end_fails"
+help = "dd"
+before = "a\n|b"
+keys = "3dd"
+after = "a\n|b"
+
+[[case]]
+name = "dd_deletes_the_only_line"
+help = "dd"
+before = "a|bc"
+keys = "dd"
+after = "|"
+
+[[case]]
+name = "d_dollar_deletes_to_the_end_and_moves_left"
+help = "D"
+before = "ab|cd"
+keys = "d$"
+after = "a|b"
+
+[[case]]
+name = "big_d_with_a_count"
+help = "D"
+before = "a|bc\ndef\nghi"
+keys = "2D"
+after = "|a\nghi"
+
+[[case]]
+name = "x_deletes_characters_and_stops_at_the_end"
+help = "x"
+before = "a|bc"
+keys = "5x"
+after = "|a"
+registers = { '"' = "bc" }
+
+[[case]]
+name = "big_x_deletes_before_the_cursor"
+help = "X"
+before = "abc|d"
+keys = "2X"
+after = "a|d"
+
+[[case]]
+name = "x_deletes_a_whole_grapheme_cluster"
+help = "x"
+before = "|éx"
+keys = "x"
+after = "|x"
+
+[[case]]
+name = "dj_deletes_two_lines"
+help = "linewise"
+before = "a\n|b\nc\nd"
+keys = "dj"
+after = "a\n|d"
+
+[[case]]
+name = "dk_on_the_first_line_fails"
+help = "k"
+before = "|a\nb"
+keys = "dk"
+after = "|a\nb"
+
+[[case]]
+name = "dl_on_an_empty_line_does_nothing"
+help = "l"
+before = "a\n|\nb"
+keys = "dl"
+after = "a\n|\nb"
+
+[[case]]
+name = "d_gg_deletes_to_the_first_line"
+help = "gg"
+before = "a\nb\n|c\nd"
+keys = "dgg"
+after = "|d"
+
+[[case]]
+name = "d_big_g_deletes_to_the_last_line"
+help = "G"
+before = "a\n|b\nc"
+keys = "dG"
+after = "|a"
+
+[[case]]
+name = "d_brace_is_exclusive_linewise_from_the_line_start"
+help = "exclusive-linewise"
+before = "|a\nb\n\nc"
+keys = "d}"
+after = "|\nc"
+
+[[case]]
+name = "d_brace_from_the_middle_of_a_line_is_characterwise"
+help = "exclusive"
+before = "a|b\nc\n\nd"
+keys = "d}"
+after = "|a\n\nd"
+
+[[case]]
+name = "dw_across_a_line_break_ending_at_column_zero_is_inclusive"
+help = "exclusive"
+before = "a |b\n  c"
+keys = "dw"
+after = "a| \n  c"
+
+[[case]]
+name = "de_deletes_to_the_word_end"
+help = "e"
+before = "|foo bar"
+keys = "de"
+after = "| bar"
+
+[[case]]
+name = "d_f_is_inclusive"
+help = "f"
+before = "|a,b,c"
+keys = "d2f,"
+after = "|c"
+
+[[case]]
+name = "d_t_is_inclusive_of_the_character_before"
+help = "t"
+before = "|abc)"
+keys = "dt)"
+after = "|)"
+
+[[case]]
+name = "d_b_deletes_backward"
+help = "b"
+before = "one two |three"
+keys = "db"
+after = "one |three"
+
+[[case]]
+name = "d_percent_deletes_the_bracketed_text"
+help = "%"
+before = "a |(b c) d"
+keys = "d%"
+after = "a | d"
+
+[[case]]
+name = "d_bar_deletes_to_a_column"
+help = "bar"
+before = "abcde|f"
+keys = "d2|"
+after = "a|f"
+
+[[case]]
+name = "d_h_at_column_zero_fails"
+help = "h"
+before = "|abc"
+keys = "dh"
+after = "|abc"
+
+# Forced motions (:help o_v).
+
+[[case]]
+name = "dvj_deletes_characterwise"
+help = "o_v"
+before = "a|bc\ndef"
+keys = "dvj"
+after = "a|ef"
+
+[[case]]
+name = "dv_e_makes_e_exclusive"
+help = "o_v"
+before = "|foo bar"
+keys = "dve"
+after = "|o bar"
+
+[[case]]
+name = "d_big_v_w_deletes_the_line"
+help = "o_V"
+before = "a\nfoo |bar\nb"
+keys = "dVw"
+after = "a\n|b"
+
+[[case]]
+name = "d_ctrl_v_j_deletes_a_block"
+help = "o_CTRL-V"
+before = "a|bcd\nefgh"
+keys = "d<C-v>j"
+after = "a|cd\negh"
+
+# Change (:help changing).
+
+[[case]]
+name = "cw_changes_to_the_end_of_the_word"
+help = "cw"
+before = "|foo bar"
+keys = "cwbaz<Esc>"
+after = "ba|z bar"
+
+[[case]]
+name = "cw_on_a_blank_changes_one_character"
+help = "cw"
+before = "foo|  bar"
+keys = "cwX<Esc>"
+after = "foo|Xbar"
+
+[[case]]
+name = "c2w_changes_two_words"
+help = "cw"
+before = "|one two three"
+keys = "c2wX<Esc>"
+after = "|X three"
+
+[[case]]
+name = "cc_keeps_the_indent_with_autoindent"
+help = "cc"
+before = "  a|bc\nd"
+keys = "ccx<Esc>"
+after = "  |x\nd"
+
+[[case]]
+name = "cc_drops_the_indent_without_autoindent"
+help = "cc"
+options = "noautoindent"
+before = "  a|bc\nd"
+keys = "ccx<Esc>"
+after = "|x\nd"
+
+[[case]]
+name = "big_c_changes_to_the_end_of_the_line"
+help = "C"
+before = "ab|cd"
+keys = "Cxy<Esc>"
+after = "abx|y"
+
+[[case]]
+name = "s_substitutes_characters"
+help = "s"
+before = "|abcd"
+keys = "2sX<Esc>"
+after = "|Xcd"
+
+[[case]]
+name = "big_s_substitutes_lines"
+help = "S"
+before = "a\n|b\nc\nd"
+keys = "2SX<Esc>"
+after = "a\n|X\nd"
+
+[[case]]
+name = "cj_changes_two_lines_into_one"
+help = "c"
+before = "|a\nb\nc"
+keys = "cjX<Esc>"
+after = "|X\nc"
+
+[[case]]
+name = "c_dollar_on_an_empty_line_inserts"
+help = "C"
+before = "a\n|\nb"
+keys = "c$X<Esc>"
+after = "a\n|X\nb"
+
+# Yank (:help yank).
+
+[[case]]
+name = "yw_yanks_without_moving"
+help = "yw"
+before = "a |bc def"
+keys = "yw"
+after = "a |bc def"
+registers = { '"' = "bc ", "0" = "bc " }
+
+[[case]]
+name = "yb_moves_to_the_start_of_the_yank"
+help = "y"
+before = "abc de|f"
+keys = "yb"
+after = "abc |def"
+registers = { '"' = "de" }
+
+[[case]]
+name = "yy_yanks_lines"
+help = "yy"
+before = "|a\nb\nc"
+keys = "2yy"
+after = "|a\nb\nc"
+registers = { '"' = { text = "a\nb\n", type = "V" } }
+
+[[case]]
+name = "yk_moves_to_the_first_yanked_line"
+help = "y"
+before = "a\nb\n|c"
+keys = "yk"
+after = "a\n|b\nc"
+registers = { '"' = "b\nc\n" }
+
+[[case]]
+name = "big_y_yanks_the_line"
+help = "Y"
+before = "a|b\nc"
+keys = "Y"
+after = "a|b\nc"
+registers = { '"' = { text = "ab\n", type = "V" } }
+
+[[case]]
+name = "y_dollar_yanks_to_the_end"
+help = "y$"
+before = "a|bc"
+keys = "y$"
+after = "a|bc"
+registers = { '"' = { text = "bc", type = "v" } }
+
+[[case]]
+name = "y_ctrl_v_yanks_a_block"
+help = "o_CTRL-V"
+before = "|abc\ndef"
+keys = "jlma0ky<C-v>`a"
+after = "|abc\ndef"
+registers = { '"' = { text = "ab\nde", type = "b2" } }
+
+# Put (:help put).
+
+[[case]]
+name = "p_puts_characters_after_the_cursor"
+help = "p"
+before = "|abc"
+keys = "ylp"
+after = "a|abc"
+
+[[case]]
+name = "p_with_a_count"
+help = "p"
+before = "|ab"
+keys = "yl3p"
+after = "aaa|ab"
+
+[[case]]
+name = "big_p_puts_before_the_cursor"
+help = "P"
+before = "a|bc"
+keys = "ylP"
+after = "a|bbc"
+
+[[case]]
+name = "p_puts_lines_below"
+help = "p"
+before = "  |a\nb"
+keys = "yyjp"
+after = "  a\nb\n  |a"
+
+[[case]]
+name = "big_p_puts_lines_above"
+help = "P"
+before = "a\n|b"
+keys = "yyk2P"
+after = "|b\nb\na\nb"
+
+[[case]]
+name = "gp_leaves_the_cursor_after_the_text"
+help = "gp"
+before = "|a\nb"
+keys = "yygp"
+after = "a\na\n|b"
+
+[[case]]
+name = "gp_characterwise"
+help = "gp"
+before = "|ab"
+keys = "ylgp"
+after = "aa|b"
+
+[[case]]
+name = "big_gp_puts_before_and_moves_after"
+help = "gP"
+before = "a|b"
+keys = "ylgP"
+after = "ab|b"
+
+[[case]]
+name = "p_multiline_characterwise"
+help = "p"
+before = "a|bc\nde"
+keys = "vjyGp"
+after = "abc\nd|bc\ndee"
+
+[[case]]
+name = "p_puts_a_block"
+help = "blockwise-register"
+before = "|ab\ncd\nef"
+keys = "<C-v>jly$p"
+after = "ab|ab\ncdcd\nef"
+
+[[case]]
+name = "p_puts_a_block_past_short_lines"
+help = "blockwise-register"
+before = "|abc\nde\nf"
+keys = "<C-v>jjy$p"
+after = "abc|a\nde d\nf  f"
+
+[[case]]
+name = "p_puts_a_block_into_a_tab"
+help = "blockwise-register"
+before = "|1\n2\nabc\n\tx"
+keys = "<C-v>jyjjlp"
+after = "1\n2\nab|1c\n  2      x"
+
+[[case]]
+name = "bracket_p_adjusts_the_indent"
+help = "]p"
+before = "|a\n    b"
+keys = "yyj]p"
+after = "a\n    b\n    |a"
+
+[[case]]
+name = "p_from_an_empty_register_fails"
+help = "p"
+before = "|a"
+keys = '"zp'
+after = "|a"
+
+# Join (:help J).
+
+[[case]]
+name = "big_j_joins_with_a_space"
+help = "J"
+before = "|a\n   b"
+keys = "J"
+after = "a| b"
+
+[[case]]
+name = "big_j_with_a_count_joins_that_many_lines"
+help = "J"
+before = "|a\nb\nc\nd"
+keys = "3J"
+after = "a b| c\nd"
+
+[[case]]
+name = "big_j_adds_two_spaces_after_a_period"
+help = "'joinspaces'"
+before = "|a.\nb"
+keys = "J"
+after = "a.|  b"
+
+[[case]]
+name = "big_j_adds_no_space_before_a_paren"
+help = "J"
+before = "|f(\n)"
+keys = "J"
+after = "f(|)"
+
+[[case]]
+name = "big_j_with_an_empty_line"
+help = "J"
+before = "|a\n\nb"
+keys = "J"
+after = "|a\nb"
+
+[[case]]
+name = "big_j_keeps_trailing_blanks_and_adds_no_space"
+help = "J"
+before = "|a  \nb"
+keys = "J"
+after = "a  |b"
+
+[[case]]
+name = "big_j_on_the_last_line_fails"
+help = "J"
+before = "a\n|b"
+keys = "J"
+after = "a\n|b"
+
+[[case]]
+name = "gj_joins_without_spaces"
+help = "gJ"
+before = "|a\n  b"
+keys = "gJ"
+after = "a|  b"
+
+# Replace and case (:help r, :help ~, :help g~).
+
+[[case]]
+name = "r_replaces_characters"
+help = "r"
+before = "|abcd"
+keys = "3rx"
+after = "xx|xd"
+
+[[case]]
+name = "r_with_too_large_a_count_fails"
+help = "r"
+before = "|ab"
+keys = "3rx"
+after = "|ab"
+
+[[case]]
+name = "r_enter_splits_the_line"
+help = "r"
+before = "  a|bc"
+keys = "r<CR>"
+after = "  a\n | c"
+
+[[case]]
+name = "r_replaces_a_wide_character"
+help = "r"
+before = "|日b"
+keys = "rx"
+after = "|xb"
+
+[[case]]
+name = "tilde_toggles_case_and_moves"
+help = "~"
+before = "|abC"
+keys = "2~"
+after = "AB|C"
+
+[[case]]
+name = "g_tilde_w_toggles_a_word"
+help = "g~"
+before = "|abC def"
+keys = "g~w"
+after = "|ABc def"
+
+[[case]]
+name = "g_tilde_tilde_toggles_the_line"
+help = "g~~"
+before = "a|bC\nd"
+keys = "g~~"
+after = "|ABc\nd"
+
+[[case]]
+name = "gu_and_gU_change_case"
+help = "gu"
+before = "|ABC def"
+keys = "guiwwgUiw"
+after = "abc |DEF"
+
+[[case]]
+name = "gUU_uppercases_lines"
+help = "gUU"
+before = "|ab\ncd\nef"
+keys = "2gUU"
+after = "|AB\nCD\nef"
+
+[[case]]
+name = "g_question_rot13"
+help = "g?"
+before = "|Hello"
+keys = "g?$"
+after = "|Uryyb"
+
+[[case]]
+name = "gu_of_sharp_s_upper"
+help = "gU"
+before = "|straße"
+keys = "gUiw"
+after = "|STRAẞE"
+
+# Shift (:help shift-left-right).
+
+[[case]]
+name = "greater_greater_shifts_lines"
+help = ">>"
+options = "sw=4"
+before = "|a\nb\nc"
+keys = "2>>"
+after = "    |a\n    b\nc"
+
+[[case]]
+name = "less_less_shifts_left"
+help = "<<"
+options = "sw=4"
+before = "      |a"
+keys = "<<"
+after = "  |a"
+
+[[case]]
+name = "shift_uses_tabs_without_expandtab"
+help = ">>"
+options = "sw=4"
+before = "    |a"
+keys = ">>"
+after = "\t|a"
+
+[[case]]
+name = "shift_with_expandtab_uses_spaces"
+help = ">>"
+options = "sw=4 et"
+before = "\t|a"
+keys = ">>"
+after = "            |a"
+
+[[case]]
+name = "shift_does_not_indent_empty_lines"
+help = ">>"
+options = "sw=2"
+before = "|a\n\nb"
+keys = ">2j"
+after = "  |a\n\n  b"
+
+[[case]]
+name = "shiftround_rounds_the_indent"
+help = "'shiftround'"
+options = "sw=4 sr"
+before = "   |a"
+keys = ">>"
+after = "    |a"
+
+[[case]]
+name = "shift_with_a_motion"
+help = ">"
+options = "sw=2"
+before = "|a\nb\nc"
+keys = ">j"
+after = "  |a\n  b\nc"
+
+[[case]]
+name = "shift_with_shiftwidth_zero_uses_tabstop"
+help = "'shiftwidth'"
+options = "sw=0 ts=4 et"
+before = "|a"
+keys = ">>"
+after = "    |a"
+
+# Format (:help gq).
+
+[[case]]
+name = "gqq_wraps_a_long_line"
+help = "gq"
+options = "tw=10"
+before = "|aaa bbb ccc ddd"
+keys = "gqq"
+after = "aaa bbb\n|ccc ddd"
+
+[[case]]
+name = "gq_joins_and_wraps_a_paragraph"
+help = "gq"
+options = "tw=20"
+before = "|one two\nthree four five six seven\n\nnext"
+keys = "gqap"
+after = "one two three four\nfive six seven\n|\nnext"
+
+[[case]]
+name = "gw_keeps_the_cursor"
+help = "gw"
+options = "tw=10"
+before = "aaa |bbb ccc ddd"
+keys = "gww"
+after = "aaa |bbb\nccc ddd"
+
+# Text objects (:help text-objects).
+
+[[case]]
+name = "diw_deletes_a_word"
+help = "iw"
+before = "foo b|ar baz"
+keys = "diw"
+after = "foo | baz"
+
+[[case]]
+name = "daw_deletes_a_word_and_its_space"
+help = "aw"
+before = "foo b|ar baz"
+keys = "daw"
+after = "foo |baz"
+
+[[case]]
+name = "daw_at_the_line_end_takes_the_space_before"
+help = "aw"
+before = "foo ba|r"
+keys = "daw"
+after = "fo|o"
+
+[[case]]
+name = "diw_on_blanks_deletes_the_blanks"
+help = "iw"
+before = "foo | bar"
+keys = "diw"
+after = "foo|bar"
+
+[[case]]
+name = "d2aw_deletes_two_words"
+help = "aw"
+before = "|one two three"
+keys = "d2aw"
+after = "|three"
+
+[[case]]
+name = "ciw_changes_a_word"
+help = "iw"
+before = "foo b|ar baz"
+keys = "ciwX<Esc>"
+after = "foo |X baz"
+
+[[case]]
+name = "daw_with_punctuation"
+help = "aw"
+before = "foo.b|ar baz"
+keys = "daw"
+after = "foo.|baz"
+
+[[case]]
+name = "diw_big_word"
+help = "iW"
+before = "x foo.b|ar baz"
+keys = "diW"
+after = "x | baz"
+
+[[case]]
+name = "dis_deletes_a_sentence"
+help = "is"
+before = "One. Tw|o three.  Four."
+keys = "dis"
+after = "One. |  Four."
+
+[[case]]
+name = "das_deletes_a_sentence_and_its_space"
+help = "as"
+before = "One. Tw|o three.  Four."
+keys = "das"
+after = "One. |Four."
+
+[[case]]
+name = "dip_deletes_a_paragraph"
+help = "ip"
+before = "a\n|b\nc\n\nd"
+keys = "dip"
+after = "|\nd"
+
+[[case]]
+name = "dap_deletes_a_paragraph_and_the_blank_lines_after"
+help = "ap"
+before = "|a\nb\n\n\nc"
+keys = "dap"
+after = "|c"
+
+[[case]]
+name = "di_paren_deletes_inside_parens"
+help = "i("
+before = "f(a, |b)"
+keys = "di("
+after = "f(|)"
+
+[[case]]
+name = "da_paren_deletes_the_parens"
+help = "a("
+before = "f(a, |b) x"
+keys = "da("
+after = "f| x"
+
+[[case]]
+name = "di_brace_on_multiple_lines_keeps_the_braces"
+help = "i{"
+before = "if x {\n  a\n  |b\n}"
+keys = "di{"
+after = "if x {\n|}"
+
+[[case]]
+name = "di_paren_with_a_count_selects_the_outer_pair"
+help = "i("
+before = "f(a, g(|b))"
+keys = "d2i("
+after = "f(|)"
+
+[[case]]
+name = "ci_bracket"
+help = "i["
+before = "x[a|b]"
+keys = "ci[0<Esc>"
+after = "x[|0]"
+
+[[case]]
+name = "di_angle"
+help = "i<"
+before = "<a|b>"
+keys = "di<"
+after = "<|>"
+
+[[case]]
+name = "di_quote_deletes_inside_quotes"
+help = "i\""
+before = "x = \"a|b c\" y"
+keys = "di\""
+after = "x = \"|\" y"
+
+[[case]]
+name = "da_quote_includes_the_trailing_space"
+help = "a\""
+before = "x = \"a|b\" y"
+keys = "da\""
+after = "x = |y"
+
+[[case]]
+name = "di_quote_finds_the_next_quote_on_the_line"
+help = "i\""
+before = "|x = \"ab\""
+keys = "di\""
+after = "x = \"|\""
+
+[[case]]
+name = "di_single_quote"
+help = "i'"
+before = "'a|b'"
+keys = "di'"
+after = "'|'"
+
+[[case]]
+name = "di_backtick"
+help = "i`"
+before = "`a|b`"
+keys = "di`"
+after = "`|`"
+
+[[case]]
+name = "dit_deletes_inside_a_tag"
+help = "it"
+before = "<a><b>x|y</b></a>"
+keys = "dit"
+after = "<a><b>|</b></a>"
+
+[[case]]
+name = "dat_deletes_a_tag"
+help = "at"
+before = "<a><b>x|y</b></a>"
+keys = "dat"
+after = "<a>|</a>"
+
+[[case]]
+name = "yiw_moves_to_the_start_of_the_word"
+help = "iw"
+before = "foo b|ar"
+keys = "yiw"
+after = "foo |bar"
+registers = { '"' = "bar" }
+
+# Indent (:help =).
+
+[[case]]
+name = "equal_equal_indents_like_the_line_above"
+help = "=="
+before = "  a\n|b"
+keys = "=="
+after = "  a\n  |b"
+
+# Counts multiply (:help count).
+
+[[case]]
+name = "counts_before_and_after_the_operator_multiply"
+help = "count"
+before = "|a b c d e f g"
+keys = "2d3w"
+after = "|g"
+
+[[case]]
+name = "r_enter_at_the_end_drops_the_autoindent"
+help = "r"
+before = "  a|b"
+keys = "r<CR>"
+after = "  a\n|"
+
+[[case]]
+name = "r_enter_drops_the_blanks_after"
+help = "r"
+before = "x|y  z"
+keys = "r<CR>"
+after = "x\n|z"
+
+[[case]]
+name = "r_enter_with_a_count_inserts_one_line_break"
+help = "r"
+before = "a|bcd"
+keys = "2r<CR>"
+after = "a\n|d"
+
+[[case]]
+name = "gq_brace_leaves_the_cursor_after_the_paragraph"
+help = "gq"
+options = "tw=10"
+before = "|aaa bbb ccc\n\nx"
+keys = "gq}"
+after = "aaa bbb\nccc\n|\nx"
+
+[[case]]
+name = "g_tilde_j_keeps_the_column"
+help = "g~"
+before = "a|bc\nxyzw"
+keys = "g~j"
+after = "A|BC\nXYZW"
+
+[[case]]
+name = "g_tilde_tilde_goes_to_the_first_non_blank"
+help = "g~~"
+before = "  ab|Cd\nxyz"
+keys = "g~~"
+after = "  |ABcD\nxyz"
+
+[[case]]
+name = "c_dollar_on_an_empty_last_line"
+help = "C"
+before = "a\n|"
+keys = "CX<Esc>"
+after = "a\n|X"
+
+[[case]]
+name = "d_dollar_on_an_empty_line_does_nothing"
+help = "D"
+before = "a\n|\nb"
+keys = "D"
+after = "a\n|\nb"
+
+[[case]]
+name = "case_operators_use_vims_one_character_mappings"
+help = "gU"
+before = "|ßŉﬁǅǆΣςİıǰ\nßŉﬁǅǆΣςİıǰ\nßŉﬁǅǆΣςİıǰ"
+keys = "gUUj020~jguu"
+after = "ẞŉﬁǄǄΣΣİIǰ\nẞŉﬁǄǄσΣiIǰ\n|ßŉﬁǅǆσςiıǰ"
+
+[[case]]
+name = "tilde_on_greek_with_ypogegrammeni"
+help = "~"
+before = "|ᾈᾀᾼᾳ"
+keys = "4~"
+after = "ᾀᾈᾳ|ᾼ"

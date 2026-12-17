@@ -11,12 +11,15 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position as ScreenPos, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
-use super::sanitize::{sanitize_tail, sanitize_to_width};
+use super::sanitize::{sanitize_tail, sanitize_to_width, wrap_to_width};
 use crate::core::buffer::LoadState;
-use crate::core::edit::Mode;
-use crate::core::editor::{Editor, MessageKind};
+use crate::core::edit::{Mode, VisualKind};
+use crate::core::editor::{Editor, MessageKind, Prompt, Selection};
 use crate::core::options::OptionId;
-use crate::core::text::{CellContent, DisplayCell, LineCells, display_col_of};
+use crate::core::text::{
+    ByteCol, CellContent, DisplayCell, DisplayCol, LineCells, LineIdx, Position, display_col_of,
+    line_width, tab_width,
+};
 
 /// Style of visible forms of non-printable characters (Vim's `SpecialKey`).
 const SPECIAL: Style = Style::new().fg(Color::Blue);
@@ -26,6 +29,18 @@ const END_OF_BUFFER: Style = Style::new().fg(Color::Blue);
 const STATUS_LINE: Style = Style::new().add_modifier(Modifier::REVERSED);
 /// Style of error messages (Vim's `ErrorMsg`).
 const ERROR: Style = Style::new().fg(Color::White).bg(Color::Red);
+/// Style added to the Visual selection (Vim's `Visual`).
+const VISUAL: Style = Style::new().add_modifier(Modifier::REVERSED);
+/// Style of warnings and questions (Vim's `WarningMsg`).
+const WARNING: Style = Style::new().fg(Color::Red);
+/// Style of the mode message (Vim's `ModeMsg`).
+const MODE_MSG: Style = Style::new().add_modifier(Modifier::BOLD);
+/// Style of the completion popup (Vim's `Pmenu`).
+const PMENU: Style = Style::new().fg(Color::Black).bg(Color::Magenta);
+/// Style of the selected completion (Vim's `PmenuSel`).
+const PMENU_SEL: Style = Style::new().fg(Color::Black).bg(Color::Gray);
+/// The narrowest completion popup (Vim's default 'pumwidth').
+const PMENU_MIN_WIDTH: usize = 15;
 
 /// Width of the `showcmd` area at the right of the command line, as in Vim.
 const SHOWCMD_WIDTH: u16 = 11;
@@ -65,7 +80,16 @@ pub fn draw(frame: &mut Frame<'_>, editor: &Editor) {
         draw_command_line(buf, Rect::new(area.x, command_row, area.width, 1), editor);
     let cursor = match editor.mode() {
         Mode::CommandLine => Some(command_cursor),
-        Mode::Normal => view.cursor,
+        Mode::Normal | Mode::Insert | Mode::Replace | Mode::Visual(_) | Mode::InsertNormal => {
+            view.cursor
+        }
+    };
+    if let Some(cursor) = view.cursor {
+        draw_completion(frame.buffer_mut(), area, text_rows, editor, cursor);
+    }
+    let cursor = match editor.prompt() {
+        Some(prompt) => draw_prompt(frame.buffer_mut(), area, prompt),
+        None => cursor,
     };
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
@@ -75,6 +99,17 @@ pub fn draw(frame: &mut Frame<'_>, editor: &Editor) {
 fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buf.cell_mut((x, y)) {
         cell.set_symbol(symbol).set_style(style);
+    }
+}
+
+/// Adds the Visual highlight to `width` cells starting at (`x`, `y`).
+fn highlight(buf: &mut Buffer, rect: Rect, x: usize, y: u16, width: usize) {
+    for i in 0..width.max(1) {
+        if let Some(sx) = col(rect, x + i)
+            && let Some(cell) = buf.cell_mut((sx, y))
+        {
+            cell.set_style(VISUAL);
+        }
     }
 }
 
@@ -145,13 +180,42 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
     let width = usize::from(rect.width);
     let mut y = rect.y;
     let mut line = window.top_line();
+    let selection = editor.selection();
+    // In Insert mode the cursor sits on the first column of a tab, and may be past the end.
+    let insert = editor.mode().is_insert();
+    // Whether display column `at` of `cell` is selected. A block selects the columns of a
+    // tab or a visible form that it covers, and a character by its first column, as Vim's
+    // win_line() does.
+    let selected = |line: LineIdx, cell: &DisplayCell<'_>, at: usize| {
+        selection.is_some_and(|s: Selection| match (&cell.content, s.kind) {
+            (CellContent::Tab | CellContent::Visible(_), VisualKind::Block) => {
+                s.contains(line, cell.byte, DisplayCol::new(at))
+            }
+            _ => s.contains(line, cell.byte, cell.col),
+        })
+    };
 
     while y < rect.bottom() {
         let Some(slice) = text.line(line) else { break };
         let cursor_col = (line == cursor.line).then_some(cursor.col);
-        if cursor_col.is_some() && slice.len_bytes() == 0 {
+        let len = slice.len_bytes();
+        if cursor_col.is_some() && len == 0 {
             view.cursor = Some(ScreenPos::new(rect.x, y));
         }
+        // A selected line break shows as one highlighted cell after the text; a block never
+        // selects one (Vim's win_line()).
+        let eol_selected = selection.is_some_and(|s| {
+            line >= s.start.line
+                && line <= s.end.line
+                && match s.kind {
+                    VisualKind::Line => true,
+                    VisualKind::Block => false,
+                    VisualKind::Char => {
+                        let eol = Position::new(line, ByteCol::new(len));
+                        eol >= s.start && eol <= s.end
+                    }
+                }
+        });
         let mut fully_drawn = true;
         if wrap {
             let mut x = 0usize;
@@ -177,6 +241,9 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                             if is_cursor {
                                 view.cursor = Some(ScreenPos::new(sx, y));
                             }
+                            if selected(line, &cell, cell.col.get()) {
+                                highlight(buf, rect, x, y, w);
+                            }
                         }
                         x += w;
                     }
@@ -192,10 +259,13 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                             }
                             if let Some(sx) = col(rect, x) {
                                 draw_piece(buf, sx, y, &cell, index);
+                                if selected(line, &cell, cell.col.get() + index) {
+                                    highlight(buf, rect, x, y, 1);
+                                }
                                 // In Normal mode the cursor sits on the last column of a tab
                                 // and on the first column of a visible form, as in Vim.
                                 let cursor_here = match cell.content {
-                                    CellContent::Tab => index + 1 == cell.width,
+                                    CellContent::Tab if !insert => index + 1 == cell.width,
                                     _ => index == 0,
                                 };
                                 if is_cursor && cursor_here {
@@ -210,6 +280,21 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                     }
                 }
             }
+            if fully_drawn && len > 0 && (cursor_col == Some(ByteCol::new(len)) || eol_selected) {
+                // Past the end of the line: the next column, or the next row when full.
+                let (ex, ey) = if x >= width { (0, y + 1) } else { (x, y) };
+                if ey < rect.bottom() {
+                    if cursor_col == Some(ByteCol::new(len)) {
+                        view.cursor = col(rect, ex).map(|sx| ScreenPos::new(sx, ey));
+                    }
+                    if eol_selected {
+                        highlight(buf, rect, ex, ey, 1);
+                    }
+                }
+            }
+            if len == 0 && eol_selected {
+                highlight(buf, rect, 0, y, 1);
+            }
         } else {
             let left = window.left_col().get();
             for cell in LineCells::new(slice, tabstop) {
@@ -222,6 +307,7 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                     break;
                 }
                 let is_cursor = cursor_col == Some(cell.byte);
+                let (first, last) = (start.max(left), end.min(left + width));
                 match &cell.content {
                     CellContent::Text(grapheme) if start >= left && end <= left + width => {
                         if let Some(sx) = col(rect, start - left) {
@@ -235,7 +321,6 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                         // A wide character cut by an edge of the window: show its visible part
                         // as markers, as Vim does with 'listchars' precedes and extends.
                         let marker = if start < left { "<" } else { ">" };
-                        let (first, last) = (start.max(left), end.min(left + width));
                         for c in first..last {
                             if let Some(sx) = col(rect, c - left) {
                                 put(buf, sx, y, marker, SPECIAL);
@@ -249,7 +334,6 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                         }
                     }
                     CellContent::Tab | CellContent::Visible(_) => {
-                        let (first, last) = (start.max(left), end.min(left + width));
                         for c in first..last {
                             if let Some(sx) = col(rect, c - left) {
                                 draw_piece(buf, sx, y, &cell, c - start);
@@ -260,7 +344,7 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                             // the first column of a visible form, as in Vim; if that column is
                             // cut off, on the nearest one shown.
                             let want = match cell.content {
-                                CellContent::Tab => end - 1,
+                                CellContent::Tab if !insert => end - 1,
                                 _ => start,
                             };
                             if let Some(sx) = col(rect, want.clamp(first, last - 1) - left) {
@@ -268,6 +352,23 @@ fn draw_window(buf: &mut Buffer, rect: Rect, editor: &Editor) -> WindowView {
                             }
                         }
                     }
+                }
+                for c in first..last {
+                    if selected(line, &cell, c) {
+                        highlight(buf, rect, c - left, y, 1);
+                    }
+                }
+            }
+        }
+        if !wrap {
+            let left = window.left_col().get();
+            let eol = line_width(slice, tabstop);
+            if eol >= left && (cursor_col == Some(ByteCol::new(len)) && len > 0 || eol_selected) {
+                if cursor_col == Some(ByteCol::new(len)) && len > 0 {
+                    view.cursor = col(rect, eol - left).map(|sx| ScreenPos::new(sx, y));
+                }
+                if eol_selected {
+                    highlight(buf, rect, eol - left, y, 1);
                 }
             }
         }
@@ -300,6 +401,10 @@ fn draw_status_line(buf: &mut Buffer, rect: Rect, editor: &Editor, view: &Window
     if buffer.load_state() == LoadState::New {
         name.push_str(" [New]");
     }
+    if buffer.is_unprotected() {
+        // Edits that a crash would lose (design §5.7).
+        name.push_str(" [unprotected]");
+    }
 
     let line_len = text.line_len(cursor.line).unwrap_or(0);
     let tabstop = usize::try_from(
@@ -312,15 +417,18 @@ fn draw_status_line(buf: &mut Buffer, rect: Rect, editor: &Editor, view: &Window
         "0-1".to_string()
     } else {
         let byte = cursor.col.get() + 1;
+        // The cursor's screen column: in Normal mode the last column of a tab, in Insert
+        // mode its first.
+        let insert = editor.mode().is_insert();
         let virtual_col = text.line(cursor.line).map_or(byte, |slice| {
-            let start = display_col_of(slice, cursor.col, tabstop).get();
+            let start = display_col_of(slice, cursor.col, tabstop);
             let tab = slice.get_byte(cursor.col.get()) == Some(b'\t');
-            let width = if tab {
-                crate::core::text::tab_width(display_col_of(slice, cursor.col, tabstop), tabstop)
+            let width = if tab && !insert {
+                tab_width(start, tabstop)
             } else {
                 1
             };
-            start + width
+            start.get() + width
         });
         if virtual_col == byte {
             byte.to_string()
@@ -374,6 +482,23 @@ fn draw_command_line(buf: &mut Buffer, rect: Rect, editor: &Editor) -> ScreenPos
     }
     let showcmd_x = rect.width.saturating_sub(SHOWCMD_WIDTH);
     let pending = editor.pending_keys();
+    let show_mode = editor
+        .options()
+        .flag(OptionId::ShowMode, editor.option_context());
+    let mode_text = show_mode.then(|| editor.mode().show()).flatten();
+    let recording = editor
+        .recording()
+        .map(|register| format!("recording @{}", register.to_char()));
+    if editor.message().is_none() && (mode_text.is_some() || recording.is_some()) {
+        let mut x = rect.x;
+        if let Some(mode) = mode_text {
+            put_str(buf, x, rect.y, mode, MODE_MSG);
+            x += u16::try_from(mode.len()).unwrap_or(0);
+        }
+        if let Some(recording) = recording {
+            put_str(buf, x, rect.y, &recording, Style::default());
+        }
+    }
     if let Some(message) = editor.message() {
         let style = match message.kind() {
             MessageKind::Error => ERROR,
@@ -395,13 +520,126 @@ fn draw_command_line(buf: &mut Buffer, rect: Rect, editor: &Editor) -> ScreenPos
     ScreenPos::new(rect.x, rect.y)
 }
 
+/// Draws a question over the bottom of the screen, as Vim's confirm() does in a terminal:
+/// the message, then the choices with the cursor after them. Returns the cursor position.
+fn draw_prompt(buf: &mut Buffer, area: Rect, prompt: &Prompt) -> Option<ScreenPos> {
+    let width = usize::from(area.width);
+    let mut rows: Vec<(String, Style)> = prompt
+        .message
+        .split('\n')
+        .flat_map(|line| wrap_to_width(line, width))
+        .map(|row| (row, WARNING))
+        .collect();
+    rows.extend(
+        wrap_to_width(&prompt.choices_line(), width)
+            .into_iter()
+            .map(|row| (row, Style::default())),
+    );
+    // When the screen is too short, the end matters most: it holds the choices.
+    let shown = rows.get(rows.len().saturating_sub(usize::from(area.height))..)?;
+    let count = u16::try_from(shown.len()).ok()?;
+    let top = area.bottom().checked_sub(count)?;
+    fill(
+        buf,
+        Rect::new(area.x, top, area.width, count),
+        Style::default(),
+    );
+    for (y, (row, style)) in (top..).zip(shown) {
+        put_str(buf, area.x, y, row, *style);
+    }
+    let (last, _) = shown.last()?;
+    let used = unicode_width::UnicodeWidthStr::width(last.as_str());
+    let x = u16::try_from(used).unwrap_or(u16::MAX).min(area.width - 1);
+    Some(ScreenPos::new(area.x + x, area.bottom() - 1))
+}
+
+/// Draws the keyword-completion popup as Vim's pum_display() does: the items line up with
+/// the start of the completed word, below the cursor, or above it when they do not fit below
+/// and there is more room above.
+fn draw_completion(
+    buf: &mut Buffer,
+    area: Rect,
+    text_rows: u16,
+    editor: &Editor,
+    cursor: ScreenPos,
+) {
+    let Some(menu) = editor.completion_menu() else {
+        return;
+    };
+    if menu.items.is_empty() || text_rows == 0 {
+        return;
+    }
+    let count = menu.items.len();
+    let below_room = usize::from((area.y + text_rows).saturating_sub(cursor.y + 1));
+    let above_room = usize::from(cursor.y.saturating_sub(area.y));
+    let (y, rows) = if count > below_room && above_room > below_room {
+        let rows = count.min(above_room);
+        (cursor.y - u16::try_from(rows).unwrap_or(0), rows)
+    } else {
+        (cursor.y + 1, count.min(below_room))
+    };
+    if rows == 0 {
+        return;
+    }
+    let item_width = menu
+        .items
+        .iter()
+        .map(|item| unicode_width::UnicodeWidthStr::width(item.as_str()))
+        .max()
+        .unwrap_or(1);
+    // One column after the longest item, and at least Vim's default 'pumwidth'.
+    let width = u16::try_from((item_width + 1).max(PMENU_MIN_WIDTH))
+        .unwrap_or(u16::MAX)
+        .min(area.width);
+    // The column of the completed word, moved left if the popup would not fit.
+    let typed = {
+        let cursor_pos = editor.window().cursor();
+        let tabstop = usize::try_from(
+            editor
+                .options()
+                .number(OptionId::TabStop, editor.option_context()),
+        )
+        .unwrap_or(8);
+        editor
+            .current_buffer()
+            .and_then(|b| b.text().line(cursor_pos.line))
+            .map_or(0, |l| {
+                display_col_of(l, cursor_pos.col, tabstop)
+                    .get()
+                    .saturating_sub(display_col_of(l, menu.anchor.col, tabstop).get())
+            })
+    };
+    let x = cursor
+        .x
+        .saturating_sub(u16::try_from(typed).unwrap_or(u16::MAX))
+        .max(area.x)
+        .min(area.right().saturating_sub(width));
+    let first = menu.selected.map_or(0, |s| s.saturating_sub(rows - 1));
+    for (row, item) in menu.items.iter().skip(first).take(rows).enumerate() {
+        let style = if menu.selected == Some(first + row) {
+            PMENU_SEL
+        } else {
+            PMENU
+        };
+        let ry = y + u16::try_from(row).unwrap_or(0);
+        // A blank cell to the left of the items, when there is room for it.
+        let pad = u16::from(x > area.x);
+        fill(buf, Rect::new(x - pad, ry, width + pad, 1), style);
+        let shown = sanitize_to_width(item, usize::from(width));
+        put_str(buf, x, ry, &shown, style);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::buffer::FileMetadata;
+    use crate::core::buffer::Fingerprint;
     use crate::core::clock::ManualClock;
     use crate::core::editor::EditorConfig;
-    use crate::core::event::{Effect, Event, LoadedFile, ServiceMessage, TerminalEvent};
+    use crate::core::event::{
+        Effect, Event, ExternalChange, LoadedFile, ServiceMessage, TerminalEvent,
+    };
     use crate::core::keymap::{NotationContext, parse_keys};
     use crate::core::location::{EnvPath, Location};
     use crate::core::options::OptionValue;
@@ -643,5 +881,105 @@ mod tests {
         check(&editor);
         keys(&mut editor, "<CR>");
         check(&editor); // the E492 message repeats the hostile command
+    }
+
+    /// The screen as text, followed by a map of the cells that carry the Visual highlight
+    /// (`#`) and of the completion popup (`P`, `S` for the selected item).
+    fn styled_screen(editor: &Editor) -> String {
+        let (width, height) = editor.screen_size();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        let buffer = terminal
+            .draw(|frame| draw(frame, editor))
+            .expect("draw")
+            .buffer
+            .clone();
+        let map: Vec<String> = (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| match buffer.cell((x, y)) {
+                        Some(c) if c.bg == Color::Gray => 'S',
+                        Some(c) if c.bg == Color::Magenta => 'P',
+                        Some(c) if c.modifier.contains(Modifier::REVERSED) => '#',
+                        _ => '.',
+                    })
+                    .collect()
+            })
+            .collect();
+        format!("{}\n{}", screen(editor), map.join("\n"))
+    }
+
+    #[test]
+    fn insert_mode_shows_the_mode_and_a_cursor_past_the_end() {
+        let mut editor = editor("abc\n\tx", "/i.txt", 20, 5, &[]);
+        keys(&mut editor, "A");
+        insta::assert_snapshot!(screen(&editor));
+    }
+
+    #[test]
+    fn the_insert_cursor_sits_on_the_first_column_of_a_tab() {
+        let mut editor = editor("abc\n\tx", "/i.txt", 20, 5, &[]);
+        keys(&mut editor, "ji");
+        insta::assert_snapshot!(screen(&editor));
+    }
+
+    #[test]
+    fn recording_is_shown_on_the_command_line() {
+        let mut editor = editor("abc", "/r.txt", 30, 4, &[]);
+        keys(&mut editor, "qai");
+        insta::assert_snapshot!(screen(&editor));
+    }
+
+    #[test]
+    fn a_characterwise_selection_is_highlighted_to_the_line_break() {
+        let mut editor = editor("hello world\nsecond line\n\nlast", "/v.txt", 20, 7, &[]);
+        keys(&mut editor, "wvjj");
+        insta::assert_snapshot!(styled_screen(&editor));
+    }
+
+    #[test]
+    fn a_linewise_selection_is_highlighted() {
+        let mut editor = editor("one\n\nthree", "/v.txt", 12, 6, &[]);
+        keys(&mut editor, "Vjj");
+        insta::assert_snapshot!(styled_screen(&editor));
+    }
+
+    #[test]
+    fn a_block_selection_is_highlighted_across_tabs_and_wide_characters() {
+        let mut editor = editor("abcdefgh\n\txyz\n日本語abc", "/v.txt", 20, 6, &[]);
+        keys(&mut editor, "l<C-v>jjll");
+        insta::assert_snapshot!(styled_screen(&editor));
+    }
+
+    #[test]
+    fn the_completion_popup_lists_matches_under_the_word() {
+        let mut editor = editor("foobar foobaz fooqux", "/c.txt", 30, 8, &[]);
+        keys(&mut editor, "o  foo<C-n><C-n>");
+        insta::assert_snapshot!(styled_screen(&editor));
+    }
+
+    #[test]
+    fn a_question_covers_the_bottom_of_the_screen_with_its_choices() {
+        let mut editor = editor("one\ntwo\nthree\nfour", "/w.txt", 40, 7, &[]);
+        keys(&mut editor, "x");
+        let buffer = editor.window().buffer();
+        let change = ExternalChange::Changed(Fingerprint::default());
+        let _ = editor.handle(Event::Service(ServiceMessage::FileChanged {
+            buffer,
+            change,
+        }));
+        let screen = screen(&editor);
+        insta::assert_snapshot!(screen);
+        let (width, height) = editor.screen_size();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        let frame = terminal.draw(|frame| draw(frame, &editor)).expect("draw");
+        assert_eq!(frame.buffer.cell((0, 2)).map(|c| c.fg), Some(Color::Red));
+        assert_eq!(frame.buffer.cell((0, 6)).map(|c| c.fg), Some(Color::Reset));
+    }
+
+    #[test]
+    fn the_completion_popup_opens_above_the_cursor_near_the_bottom() {
+        let mut editor = editor("foo1 foo2 foo3\na\nb\nc\nd", "/c.txt", 30, 8, &[]);
+        keys(&mut editor, "Go x foo<C-n>");
+        insta::assert_snapshot!(styled_screen(&editor));
     }
 }

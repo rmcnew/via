@@ -1,19 +1,31 @@
-//! The file service: loads files in the background and reports to the event loop.
+//! The file service: reads and writes files in the background, checks them for changes made
+//! by others, and reports to the event loop.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::load::load;
-use crate::core::buffer::BufferId;
-use crate::core::event::{LoadFailure, LoadFailureKind, ServiceMessage};
-use crate::core::location::Location;
-use crate::env::EnvResolver;
+use super::decode::DecodeOptions;
+use super::load::{LoadOptions, load_with};
+use super::watch::Watches;
+use super::write::{WriteConfig, check_file, write_file};
+use crate::core::buffer::{BufferId, Fingerprint};
+use crate::core::event::{
+    LoadFailure, LoadFailureKind, ServiceMessage, WriteFailure, WriteRequest,
+};
+use crate::core::location::{EnvId, Location};
+use crate::env::{EnvHandle, EnvResolver};
+use crate::persist::SkipList;
+
+/// How long the watcher waits for a burst of activity to end before reporting it.
+const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// A request to the file service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FileRequest {
     /// Read a file into a buffer.
     Load {
@@ -21,60 +33,193 @@ pub enum FileRequest {
         buffer: BufferId,
         /// The file.
         location: Location,
+        /// Read it byte for byte.
+        binary: bool,
     },
+    /// Write a buffer to a file.
+    Write(Box<WriteRequest>),
+    /// Check whether a buffer's file changed.
+    Check {
+        /// The buffer.
+        buffer: BufferId,
+        /// Its file.
+        location: Location,
+        /// The file as last read or written.
+        expected: Fingerprint,
+    },
+    /// Watch a buffer's file.
+    Watch {
+        /// The buffer.
+        buffer: BufferId,
+        /// Its file.
+        location: Location,
+    },
+    /// Stop watching a buffer's file.
+    Unwatch {
+        /// The buffer.
+        buffer: BufferId,
+    },
+}
+
+/// How the file service reads and writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceConfig {
+    /// The largest file read, in bytes.
+    pub max_file_size: u64,
+    /// Backups and hashing for writes.
+    pub write: WriteConfig,
+    /// The persistence skip list (D38, G26).
+    pub skip: SkipList,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            max_file_size: super::DEFAULT_MAX_FILE_SIZE,
+            write: WriteConfig {
+                hash_limit: super::DEFAULT_HASH_LIMIT,
+                ..WriteConfig::default()
+            },
+            skip: SkipList::default(),
+        }
+    }
 }
 
 /// Runs the file service until `cancel` fires or the request channel closes.
 ///
-/// Each load runs as its own task, so a slow file never delays another. Results go to
+/// Each request runs as its own task, so a slow file never delays another. Results go to
 /// `results`, which the event loop always drains; progress reports are dropped when that
-/// channel is full, because a newer report will follow. Files larger than `max_file_size`
-/// bytes are refused.
+/// channel is full, because a newer report will follow. Watched files are reported once a
+/// burst of activity has been quiet for 100 ms.
 pub async fn run(
     mut requests: mpsc::Receiver<FileRequest>,
     results: mpsc::Sender<ServiceMessage>,
     envs: Arc<dyn EnvResolver>,
-    max_file_size: u64,
+    config: ServiceConfig,
     cancel: CancellationToken,
 ) {
-    let mut loads = JoinSet::new();
+    let config = Arc::new(config);
+    let mut tasks = JoinSet::new();
+    let (mut watches, mut activity) = Watches::new();
+    let mut touched: HashSet<BufferId> = HashSet::new();
+    let mut report_at: Option<tokio::time::Instant> = None;
     loop {
+        let quiet = async {
+            match report_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
             request = requests.recv() => {
-                let Some(FileRequest::Load { buffer, location }) = request else { break };
-                let results = results.clone();
-                let envs = Arc::clone(&envs);
-                let cancel = cancel.child_token();
-                loads.spawn(async move {
-                    let message = load_one(
-                        buffer,
-                        &location,
-                        &results,
-                        envs.as_ref(),
-                        max_file_size,
-                        &cancel,
-                    )
-                    .await;
-                    if let Some(message) = message {
-                        // The loop always drains this channel, so waiting here is safe.
-                        let _ = results.send(message).await;
+                let Some(request) = request else { break };
+                match request {
+                    FileRequest::Watch { buffer, location } => {
+                        if location.env == EnvId::Local {
+                            watches.watch(buffer, location.path.to_local());
+                        }
                     }
-                });
+                    FileRequest::Unwatch { buffer } => {
+                        watches.unwatch(buffer);
+                        touched.remove(&buffer);
+                    }
+                    other => {
+                        let results = results.clone();
+                        let envs = Arc::clone(&envs);
+                        let config = Arc::clone(&config);
+                        let cancel = cancel.child_token();
+                        tasks.spawn(async move {
+                            let message =
+                                serve(other, &results, envs.as_ref(), &config, &cancel).await;
+                            if let Some(message) = message {
+                                // The loop always drains this channel, so waiting is safe.
+                                let _ = results.send(message).await;
+                            }
+                        });
+                    }
+                }
             }
-            Some(_) = loads.join_next(), if !loads.is_empty() => {}
+            Some(event) = activity.recv() => {
+                let affected = watches.affected(&event);
+                if !affected.is_empty() {
+                    touched.extend(affected);
+                    report_at = Some(tokio::time::Instant::now() + DEBOUNCE);
+                }
+            }
+            () = quiet => {
+                report_at = None;
+                for buffer in touched.drain() {
+                    let _ = results.try_send(ServiceMessage::FileTouched { buffer });
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
-    loads.abort_all();
+    tasks.abort_all();
+}
+
+/// Serves one load, write, or check.
+async fn serve(
+    request: FileRequest,
+    results: &mpsc::Sender<ServiceMessage>,
+    envs: &dyn EnvResolver,
+    config: &ServiceConfig,
+    cancel: &CancellationToken,
+) -> Option<ServiceMessage> {
+    match request {
+        FileRequest::Load {
+            buffer,
+            location,
+            binary,
+        } => load_one(buffer, &location, binary, results, envs, config, cancel).await,
+        FileRequest::Write(mut request) => {
+            let result = match envs.resolve(request.location.env) {
+                Some(env) => {
+                    // The target may be another file than the buffer's, so it is checked on
+                    // its own; a backup of a file on the skip list stays in the runtime
+                    // directory.
+                    let skip =
+                        classify(&env, &request.location, request.buffer, results, config).await;
+                    request.skip_listed |= skip;
+                    write_file(&env, &request, &config.write, cancel).await
+                }
+                None => Err(WriteFailure::Other {
+                    detail: format!("environment {} is not available", request.location.env),
+                }),
+            };
+            if let Err(failure) = &result {
+                tracing::info!(path = %request.location, ?failure, "could not write file");
+            }
+            Some(ServiceMessage::FileWritten {
+                buffer: request.buffer,
+                revision: request.revision,
+                location: request.location,
+                result,
+            })
+        }
+        FileRequest::Check {
+            buffer,
+            location,
+            expected,
+        } => {
+            let env = envs.resolve(location.env)?;
+            let change =
+                check_file(&env, &location.path, &expected, config.write.hash_limit).await?;
+            Some(ServiceMessage::FileChanged { buffer, change })
+        }
+        FileRequest::Watch { .. } | FileRequest::Unwatch { .. } => None,
+    }
 }
 
 async fn load_one(
     buffer: BufferId,
     location: &Location,
+    binary: bool,
     results: &mpsc::Sender<ServiceMessage>,
     envs: &dyn EnvResolver,
-    max_file_size: u64,
+    config: &ServiceConfig,
     cancel: &CancellationToken,
 ) -> Option<ServiceMessage> {
     let Some(env) = envs.resolve(location.env) else {
@@ -86,6 +231,7 @@ async fn load_one(
             }),
         });
     };
+    classify(&env, location, buffer, results, config).await;
     let progress = |bytes: u64, total: Option<u64>| {
         let _ = results.try_send(ServiceMessage::LoadProgress {
             buffer,
@@ -93,7 +239,15 @@ async fn load_one(
             total,
         });
     };
-    match load(&env, &location.path, max_file_size, &progress, cancel).await {
+    let options = LoadOptions {
+        max_size: config.max_file_size,
+        hash_limit: config.write.hash_limit,
+        decode: DecodeOptions {
+            binary,
+            ..DecodeOptions::default()
+        },
+    };
+    match load_with(&env, &location.path, &options, &progress, cancel).await {
         Ok(file) => Some(ServiceMessage::FileLoaded {
             buffer,
             result: Ok(file),
@@ -107,4 +261,25 @@ async fn load_one(
             })
         }
     }
+}
+
+/// Checks a file against the skip list and reports it, before the result of reading or writing
+/// it, on the same channel, so the editor knows before any of the file's text is journaled.
+async fn classify(
+    env: &EnvHandle,
+    location: &Location,
+    buffer: BufferId,
+    results: &mpsc::Sender<ServiceMessage>,
+    config: &ServiceConfig,
+) -> bool {
+    let skip_listed = config.skip.classify(env, &location.path).await;
+    // The loop always drains this channel, so waiting is safe.
+    let _ = results
+        .send(ServiceMessage::FileClassified {
+            buffer,
+            location: location.clone(),
+            skip_listed,
+        })
+        .await;
+    skip_listed
 }

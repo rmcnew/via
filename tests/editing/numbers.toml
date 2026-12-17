@@ -1,0 +1,95 @@
+# CTRL-A and CTRL-X (plan M1.6; :help CTRL-A).
+
+[[case]]
+name = "ctrl_a_adds_to_the_number_at_the_cursor"
+help = "CTRL-A"
+before = "x |41 y"
+keys = "<C-a>"
+after = "x 4|2 y"
+
+[[case]]
+name = "ctrl_a_finds_the_next_number"
+help = "CTRL-A"
+before = "|abc 9"
+keys = "<C-a>"
+after = "abc 1|0"
+
+[[case]]
+name = "ctrl_x_goes_negative"
+help = "CTRL-X"
+before = "|1"
+keys = "3<C-x>"
+after = "-|2"
+
+[[case]]
+name = "ctrl_a_on_a_negative_number"
+help = "CTRL-A"
+before = "|-3"
+keys = "5<C-a>"
+after = "|2"
+
+[[case]]
+name = "ctrl_a_on_hex_keeps_the_case_and_width"
+help = "'nrformats'"
+before = "|0x0fF"
+keys = "<C-a>"
+after = "0x10|0"
+
+[[case]]
+name = "ctrl_a_on_hex_lowercase"
+help = "'nrformats'"
+before = "|0xff"
+keys = "<C-a>"
+after = "0x10|0"
+
+[[case]]
+name = "ctrl_a_on_octal"
+help = "'nrformats'"
+before = "|007"
+keys = "<C-a>"
+after = "01|0"
+
+[[case]]
+name = "ctrl_a_on_binary"
+help = "'nrformats'"
+before = "|0b11"
+keys = "<C-a>"
+after = "0b10|0"
+
+[[case]]
+name = "ctrl_a_with_leading_zeros_without_octal"
+help = "'nrformats'"
+options = "nf=hex"
+before = "|007"
+keys = "<C-a>"
+after = "00|8"
+
+[[case]]
+name = "ctrl_a_on_alpha"
+help = "'nrformats'"
+options = "nf=alpha"
+before = "|a1"
+keys = "<C-a>"
+after = "|b1"
+
+[[case]]
+name = "ctrl_x_on_unsigned_stops_at_zero"
+help = "'nrformats'"
+options = "nf=unsigned"
+before = "|1"
+keys = "5<C-x>"
+after = "|0"
+
+[[case]]
+name = "ctrl_a_without_a_number_fails"
+help = "CTRL-A"
+before = "|abc"
+keys = "<C-a>"
+after = "|abc"
+
+[[case]]
+name = "ctrl_a_takes_a_dash_after_a_word_as_a_minus_sign"
+help = "CTRL-A"
+before = "|x-1"
+keys = "<C-a>"
+after = "x|0"

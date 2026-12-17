@@ -3,6 +3,7 @@
 //! M0 has one window; the split tree and tab pages arrive in M2.9.
 
 use crate::core::buffer::BufferId;
+use crate::core::marks::JumpList;
 use crate::core::options::LocalOptions;
 use crate::core::text::{DisplayCol, LineIdx, Position};
 
@@ -17,6 +18,7 @@ pub struct Window {
     width: usize,
     height: usize,
     options: LocalOptions,
+    jumps: JumpList,
 }
 
 impl Window {
@@ -32,6 +34,7 @@ impl Window {
             width: width.max(1),
             height: height.max(1),
             options: LocalOptions::default(),
+            jumps: JumpList::default(),
         }
     }
 
@@ -89,6 +92,17 @@ impl Window {
     }
 
     /// Shows another buffer, resetting the cursor and scroll position.
+    /// Returns the jump list.
+    #[must_use]
+    pub fn jumps(&self) -> &JumpList {
+        &self.jumps
+    }
+
+    /// Returns the jump list for changing.
+    pub(crate) fn jumps_mut(&mut self) -> &mut JumpList {
+        &mut self.jumps
+    }
+
     pub(crate) fn set_buffer(&mut self, buffer: BufferId) {
         self.buffer = buffer;
         self.cursor = Position::default();
