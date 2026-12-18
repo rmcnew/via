@@ -93,3 +93,63 @@ help = "CTRL-A"
 before = "|x-1"
 keys = "<C-a>"
 after = "x|0"
+
+# Numbers too big for 64 bits (Vim's vim_str2nr() and do_addsub()): the value sticks at
+# 2^64 - 1 and nothing is added.
+
+[[case]]
+name = "ctrl_a_on_a_decimal_too_big_for_64_bits_sticks_at_the_maximum"
+help = "CTRL-A"
+before = "|99999999999999999999999999999999999999999"
+keys = "<C-a>"
+after = "1844674407370955161|5"
+
+[[case]]
+name = "ctrl_x_on_a_negative_decimal_too_big_for_64_bits_keeps_its_sign"
+help = "CTRL-X"
+before = "|-99999999999999999999999999999999999999999"
+keys = "<C-x>"
+after = "-1844674407370955161|5"
+
+[[case]]
+name = "ctrl_a_on_a_30_digit_decimal_sticks_at_the_maximum"
+help = "CTRL-A"
+before = "|123456789012345678901234567890"
+keys = "<C-a>"
+after = "1844674407370955161|5"
+
+[[case]]
+name = "ctrl_a_on_hex_too_big_for_64_bits_sticks_at_the_maximum"
+help = "'nrformats'"
+before = "|0x1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+keys = "<C-a>"
+after = "0x00000000000000000000000000000000000000000000000fffffffffffffff|f"
+
+[[case]]
+name = "ctrl_a_on_binary_too_big_for_64_bits_sticks_at_the_maximum"
+help = "'nrformats'"
+before = "|0b11111111111111111111111111111111111111111111111111111111111111111"
+keys = "<C-a>"
+after = "0b0111111111111111111111111111111111111111111111111111111111111111|1"
+
+[[case]]
+name = "ctrl_a_on_the_largest_decimal_wraps_to_negative"
+help = "CTRL-A"
+before = "|18446744073709551615"
+keys = "<C-a>"
+after = "-1844674407370955161|5"
+
+[[case]]
+name = "ctrl_x_on_the_smallest_decimal_wraps_to_positive"
+help = "CTRL-X"
+before = "|-18446744073709551615"
+keys = "<C-x>"
+after = "1844674407370955161|5"
+
+[[case]]
+name = "ctrl_a_with_a_huge_count_on_unsigned_sticks_at_the_maximum"
+help = "'nrformats'"
+options = "nf=unsigned"
+before = "|18446744073709551615"
+keys = "<C-a>"
+after = "1844674407370955161|5"

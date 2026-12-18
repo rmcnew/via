@@ -32,7 +32,9 @@ Files are opened in buffers; the first is shown. These ex commands work so far: 
 A file is written to a temporary file in its directory, synced, and renamed over the original,
 which keeps its permissions; if anything fails, the original is left as it was. Files with
 several hard links, or in a directory vied may not write to, are written in place after a
-backup copy is made; if that write fails, the original is restored from the backup.
+backup copy is made; if that write fails, the original is restored from the backup. An in-place
+write opens the file once, without following a symbolic link, and stops if the path no longer
+names the file it examined.
 
 When another program changes an open file, vied notices when the terminal regains focus or when
 the file system reports the change. With `autoread` (on by default) an unchanged buffer is read
@@ -54,9 +56,15 @@ temporary and shared-memory directories (`/tmp`, `/var/tmp`, `$TMPDIR`, `/dev/sh
 `/run/user`, also when reached through a symbolic link) often hold secrets, so their recovery
 data stays in `$XDG_RUNTIME_DIR`, which is cleared on reboot; where there is no runtime
 directory (macOS), recovery is off for them. The list can be replaced with `[persist] skip`.
-Saving a file or discarding its changes removes its recovery data, and so does quitting
-normally. When edits cannot be protected (a full disk, for example), the status line shows
-`[unprotected]` and a warning repeats at most once a minute.
+A buffer's edits are journaled only once vied knows whether its file is on that list; a file
+whose environment cannot be reached counts as on it. Saving a file or discarding its changes
+removes its recovery data, and so does quitting normally. When edits cannot be protected (a
+full disk, for example), the status line shows `[unprotected]` and a warning repeats at most
+once a minute.
+
+Recovery directories and files must belong to the user; vied gives them modes 0700 and 0600
+again if they have others, and refuses data that belongs to someone else. Recovery data larger
+than four times `[files] max_file_size_mib` is reported instead of read.
 
 ## Differences from Vim
 
@@ -74,6 +82,19 @@ normally. When edits cannot be protected (a full disk, for example), the status 
   state directory rather than next to the file, written from the first change rather than when
   the file is opened, and only for buffers with a file name. Choosing "open without
   recovering" keeps the data until the buffer's first change replaces it.
+- Text yanked or deleted in a file on the persistence skip list (see Crash recovery) is not
+  copied to the system clipboard by `clipboard=unnamed` or `unnamedplus`. It stays in the
+  unnamed register, which `p` then puts. Naming `"*` or `"+` still uses the clipboard.
+- A command that would make more than 256 MiB of text, such as `999999999p`, fails with
+  E1240 ("Resulting text too long") and changes nothing. Vim's limit for a put is about 2 GiB,
+  so `999999999p` of one character succeeds there.
+- Keys typed while a file is read wait until it has been read, as they do in Vim, which reads
+  the file before it takes another key. `CTRL-C` then drops the waiting keys but does not stop
+  the reading, and the buffer cannot be changed until its file has been read. In Vim, `CTRL-C`
+  stops the reading and keeps what was read.
+- `:wq` and `:wq!` do not quit if the text was changed while the file was being written (by
+  keys typed during a slow write); the change is kept and an error says why. Vim writes the
+  file before it takes another key.
 
 ## Development
 

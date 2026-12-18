@@ -242,6 +242,8 @@ pub enum ServiceMessage {
     ClipboardText {
         /// The selection that was read.
         selection: ClipboardSelection,
+        /// The number of the read, from [`Effect::ReadClipboard`].
+        request: u64,
         /// The text.
         text: Option<ClipboardText>,
     },
@@ -480,6 +482,9 @@ pub enum Effect {
     ReadClipboard {
         /// The selection to read.
         selection: ClipboardSelection,
+        /// The number of this read, returned with its answer, so that a late answer to an
+        /// earlier read is not taken for this one.
+        request: u64,
     },
     /// Append transactions to a buffer's crash-recovery journal (design §5.7).
     Journal(Box<JournalBatch>),

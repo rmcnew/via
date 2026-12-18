@@ -35,7 +35,8 @@ impl Editor {
             ParseStep::Cancelled => {}
             ParseStep::Invalid => self.fail(),
         }
-        if self.mode == Mode::InsertNormal {
+        // A command waiting for the clipboard returns to Insert mode once it has run.
+        if self.mode == Mode::InsertNormal && self.clipboard_wait.is_none() {
             self.resume_insert();
         }
     }
@@ -780,9 +781,7 @@ impl Editor {
     // ---------------------------------------------------------------------------------------
 
     fn put(&mut self, register: Option<RegisterName>, count: usize, style: PutStyle) {
-        let name = self
-            .resolve_register(register)
-            .unwrap_or(RegisterName::Unnamed);
+        let name = self.put_register(register);
         let resume = super::repeat::Resume::Command(NormalCommand::Action {
             action: Action::Put(style),
             count: std::num::NonZeroUsize::new(count),
@@ -800,6 +799,9 @@ impl Editor {
 
     /// Puts `value` `count` times at the cursor.
     pub(super) fn put_value(&mut self, value: &RegisterValue, count: usize, style: PutStyle) {
+        if !self.check_repeated_size(put_size(value), count) {
+            return;
+        }
         match value.kind() {
             RegisterKind::Linewise => self.put_lines(value.lines(), count, style),
             RegisterKind::Charwise => self.put_chars(value.lines(), count, style),
@@ -1070,6 +1072,19 @@ impl Editor {
 /// Switches the case of one character; characters whose case change is longer stay.
 /// Vim's `~` for one character: a character with a lowercase form becomes it, else one with
 /// an uppercase form becomes that (Vim's swapchar()).
+/// The most bytes one copy of `value` adds when put: its lines with their line breaks, and
+/// for a block the padding that keeps the copies aligned.
+pub(super) fn put_size(value: &RegisterValue) -> usize {
+    let lines = value.lines();
+    let text = lines
+        .iter()
+        .fold(0usize, |sum, line| sum.saturating_add(line.len() + 1));
+    match value.kind() {
+        RegisterKind::Blockwise { width } => text.saturating_add(lines.len().saturating_mul(width)),
+        RegisterKind::Charwise | RegisterKind::Linewise => text,
+    }
+}
+
 pub(super) fn toggle_case(c: char) -> char {
     let lower = to_lower(c);
     if lower == c { to_upper(c) } else { lower }
@@ -1144,15 +1159,8 @@ impl FoundNumber {
                 char::from(base + new).to_string()
             }
             NumberKind::Decimal => {
-                let value: i128 = self.digits.parse().unwrap_or(0);
-                let value = if self.negative { -value } else { value };
-                let mut new = value.saturating_add(delta);
-                if self.unsigned {
-                    new = new.clamp(0, i128::from(u64::MAX));
-                } else {
-                    new = new.clamp(i128::from(i64::MIN), i128::from(u64::MAX));
-                }
-                let magnitude = new.unsigned_abs().to_string();
+                let (magnitude, negative) = self.add(10, delta);
+                let magnitude = magnitude.to_string();
                 // Leading zeros keep the width (`:help nrformats`, when octal does not
                 // apply).
                 let width = if self.digits.starts_with('0') && self.digits.len() > 1 {
@@ -1160,7 +1168,7 @@ impl FoundNumber {
                 } else {
                     0
                 };
-                let sign = if new < 0 { "-" } else { "" };
+                let sign = if negative { "-" } else { "" };
                 format!("{sign}{magnitude:0>width$}")
             }
             NumberKind::Hex | NumberKind::Octal | NumberKind::Binary => {
@@ -1169,10 +1177,7 @@ impl FoundNumber {
                     NumberKind::Octal => 8,
                     _ => 2,
                 };
-                let value = u64::from_str_radix(&self.digits, radix).unwrap_or(0);
-                // Unsigned arithmetic that wraps around, as in Vim.
-                let delta64 = u64::try_from(delta.rem_euclid(1 << 64)).unwrap_or(0);
-                let new = value.wrapping_add(delta64);
+                let (new, _) = self.add(radix, delta);
                 let width = self.digits.len();
                 let digits = match self.kind {
                     NumberKind::Hex => {
@@ -1195,6 +1200,58 @@ impl FoundNumber {
             }
         }
     }
+
+    /// Adds `delta` to the number as Vim's do_addsub() does, returning the new magnitude and
+    /// whether it is negative. The arithmetic is unsigned 64-bit: a number too big for it
+    /// sticks at 2^64 - 1 and is not changed (vim_str2nr()); a decimal number that wraps
+    /// around changes its sign; with "unsigned" it sticks at 0 or 2^64 - 1 instead.
+    fn add(&self, radix: u32, delta: i128) -> (u64, bool) {
+        let (old, overflow) = parse_saturating(&self.digits, radix);
+        let amount = u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX);
+        let subtract = (delta < 0) != self.negative;
+        let mut negative = self.negative;
+        let mut n = old;
+        if !overflow {
+            n = if subtract {
+                n.wrapping_sub(amount)
+            } else {
+                n.wrapping_add(amount)
+            };
+        }
+        if radix == 10 {
+            if subtract && n > old {
+                n = (!n).wrapping_add(1);
+                negative = !negative;
+            } else if !subtract && n < old {
+                n = !n;
+                negative = !negative;
+            }
+            if n == 0 {
+                negative = false;
+            }
+        }
+        if self.unsigned && negative {
+            n = if subtract { 0 } else { u64::MAX };
+            negative = false;
+        }
+        (n, negative)
+    }
+}
+
+/// Parses `digits` in `radix` as Vim's vim_str2nr() does: a value too big for 64 bits sticks
+/// at 2^64 - 1, and the second value is `true`.
+fn parse_saturating(digits: &str, radix: u32) -> (u64, bool) {
+    let mut n: u64 = 0;
+    for digit in digits.chars().filter_map(|c| c.to_digit(radix)) {
+        match n
+            .checked_mul(u64::from(radix))
+            .and_then(|n| n.checked_add(u64::from(digit)))
+        {
+            Some(next) => n = next,
+            None => return (u64::MAX, true),
+        }
+    }
+    (n, false)
 }
 
 /// Finds the number at or after `col` (Vim's `do_addsub()`).

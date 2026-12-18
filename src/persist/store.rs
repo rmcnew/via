@@ -2,7 +2,9 @@
 //!
 //! Each file's recovery data lives in a directory of its own, named by
 //! [`location_key`](super::format::location_key), with mode 0700; its files have mode 0600 and
-//! are opened without following symbolic links. The owner holds an advisory lock (`flock`) on
+//! are opened without following symbolic links. A directory or file that already exists must
+//! belong to the user, and is given those modes again if it has others; reads stop at a size
+//! limit. The owner holds an advisory lock (`flock`) on
 //! the directory's `lock` file. The kernel releases it when the process dies, even by SIGKILL,
 //! so a reused process ID never makes abandoned data look owned.
 //!
@@ -11,7 +13,7 @@
 
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, BufWriter, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -59,36 +61,55 @@ fn open(path: &Path, flags: OFlags) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
-/// Opens a regular file for reading; never a symbolic link, FIFO, or device.
+/// Checks that an open recovery directory or file belongs to the user, and gives it `mode`
+/// if it has another, so that data another user planted is never used and data a looser
+/// umask exposed is made private again.
+fn check_private(file: &File, mode: u32) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the recovery data belongs to another user",
+        ));
+    }
+    if metadata.mode() & 0o7777 != mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// Opens a regular file of the user's for reading; never a symbolic link, FIFO, or device.
 fn open_regular(path: &Path) -> io::Result<File> {
     // Non-blocking, so that a FIFO planted in its place cannot stall the open.
     let file = open(path, OFlags::RDONLY | OFlags::NONBLOCK)?;
     if !file.metadata()?.is_file() {
         return Err(unsafe_entry("the recovery file"));
     }
+    check_private(&file, 0o600)?;
     Ok(file)
 }
 
 /// Creates a recovery directory with mode 0700 (its parent must exist), or checks that an
-/// existing one is a directory and not a symbolic link.
+/// existing one is a directory of the user's and not a symbolic link, and gives it mode 0700.
 ///
 /// # Errors
 ///
-/// Returns the I/O error if the directory cannot be created, or one of kind
-/// [`io::ErrorKind::InvalidInput`] if the path is something else.
+/// Returns the I/O error if the directory cannot be created or changed, one of kind
+/// [`io::ErrorKind::InvalidInput`] if the path is something else, and one of kind
+/// [`io::ErrorKind::PermissionDenied`] if it belongs to another user.
 pub fn create_dir(dir: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => Ok(()),
+        Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(dir)?;
-            if metadata.is_dir() {
-                Ok(())
-            } else {
-                Err(unsafe_entry("the recovery directory"))
+            if !fs::symlink_metadata(dir)?.is_dir() {
+                return Err(unsafe_entry("the recovery directory"));
             }
         }
-        Err(error) => Err(error),
+        Err(error) => return Err(error),
     }
+    // Checked through a handle, so that a directory swapped for a link meanwhile is refused.
+    let opened = open(dir, OFlags::RDONLY | OFlags::DIRECTORY)?;
+    check_private(&opened, 0o700)
 }
 
 /// Takes the lock on a recovery directory, creating the directory and its lock file if needed.
@@ -107,6 +128,7 @@ pub fn lock(dir: &Path) -> io::Result<Option<DirLock>> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
+        check_private(&file, 0o600)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(None),
@@ -150,6 +172,7 @@ pub fn open_journal(dir: &Path) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(unsafe_entry("the journal"));
     }
+    check_private(&file, 0o600)?;
     Ok(file)
 }
 
@@ -173,6 +196,7 @@ pub fn write_snapshot(
         Err(error) => return Err(error),
     }
     let file = open(&tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
+    check_private(&file, 0o600)?;
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
     format::write_snapshot(&mut writer, info, seq, text)?;
     writer.flush()?;
@@ -221,14 +245,35 @@ pub fn remove(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Reads a whole recovery file.
+/// Reads a whole recovery file of at most `limit` bytes.
 ///
 /// # Errors
 ///
-/// Returns the I/O error if the file cannot be read or is not a regular file.
-pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+/// Returns the I/O error if the file cannot be read, is not a regular file, or belongs to
+/// another user; one of kind [`io::ErrorKind::FileTooLarge`] if it holds more than `limit`
+/// bytes, and one of kind [`io::ErrorKind::OutOfMemory`] if there is no memory for it.
+pub fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("it is larger than {limit} bytes"),
+        )
+    };
+    let file = open_regular(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(too_large());
+    }
     let mut bytes = Vec::new();
-    open_regular(path)?.read_to_end(&mut bytes)?;
+    usize::try_from(size)
+        .ok()
+        .and_then(|size| bytes.try_reserve_exact(size).ok())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    // A journal can grow while it is read; never past the limit.
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).map_or(true, |len| len > limit) {
+        return Err(too_large());
+    }
     Ok(bytes)
 }
 
@@ -348,6 +393,57 @@ mod tests {
     }
 
     #[test]
+    fn existing_directories_and_files_are_made_private_again() -> io::Result<()> {
+        // Regression: data left with looser modes (another umask, a copy) stayed readable.
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("data");
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        for name in [JOURNAL, LOCK, SNAPSHOT] {
+            fs::write(dir.join(name), "")?;
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o644))?;
+        }
+        let _lock = lock(&dir)?.expect("free");
+        drop(open_journal(&dir)?);
+        let _ = read(&dir.join(SNAPSHOT), 1024)?;
+        assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
+        for name in [JOURNAL, LOCK, SNAPSHOT] {
+            let mode = fs::metadata(dir.join(name))?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_data_must_belong_to_the_user() -> io::Result<()> {
+        // Data of another user cannot be made here without privileges; this checks that the
+        // owner compared is the effective user, who owns what this process creates.
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("data");
+        create_dir(&dir)?;
+        assert_eq!(
+            fs::metadata(&dir)?.uid(),
+            rustix::process::geteuid().as_raw()
+        );
+        let file = File::open(&dir)?;
+        assert!(check_private(&file, 0o700).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_stop_at_the_limit() -> io::Result<()> {
+        // Regression: a huge or growing recovery file was read whole into memory.
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join(JOURNAL);
+        fs::write(&path, "0123456789")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(read(&path, 10)?, b"0123456789");
+        let error = read(&path, 9).expect_err("too large");
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        Ok(())
+    }
+
+    #[test]
     fn symbolic_links_are_never_followed() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().join("data");
@@ -357,7 +453,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.join(JOURNAL))?;
         std::os::unix::fs::symlink(&target, dir.join(SNAPSHOT))?;
         assert!(open_journal(&dir).is_err());
-        assert!(read(&dir.join(SNAPSHOT)).is_err());
+        assert!(read(&dir.join(SNAPSHOT), u64::MAX).is_err());
         assert!(!has_snapshot(&dir));
         let linked = tmp.path().join("linked");
         std::os::unix::fs::symlink(&dir, &linked)?;

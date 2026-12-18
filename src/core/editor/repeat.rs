@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::core::edit::{Action, Count, Mode, NormalCommand, Target};
-use crate::core::event::Effect;
+use crate::core::event::{ClipboardSelection, Effect};
 use crate::core::keymap::{Key, KeyInput, NotationContext, format_keys, parse_keys};
 use crate::core::registers::{RegisterKind, RegisterName};
 
@@ -99,6 +99,8 @@ impl Typeahead {
 pub(super) struct Recording {
     register: RegisterName,
     keys: Vec<KeyInput>,
+    /// A key was typed in a buffer on the persistence skip list (G26).
+    sensitive: bool,
 }
 
 impl Recording {
@@ -132,6 +134,8 @@ impl RedoRecord {
 pub(super) enum Resume {
     Command(NormalCommand),
     InsertRegister(RegisterName, RegisterInsert),
+    /// `.`, with its count, once every clipboard selection it reads has been read.
+    Repeat(Option<Count>),
 }
 
 impl Editor {
@@ -140,7 +144,7 @@ impl Editor {
     pub(super) fn run_typeahead(&mut self) {
         let start = self.clock.now();
         loop {
-            if self.clipboard_wait.is_some() || self.exit.is_some() {
+            if self.holds_input() || self.exit.is_some() {
                 return;
             }
             if self.typeahead.has_stuffed() && self.take_interrupt() {
@@ -203,6 +207,7 @@ impl Editor {
         match resume {
             Resume::Command(command) => self.run_command(command),
             Resume::InsertRegister(name, how) => self.insert_register(name, how),
+            Resume::Repeat(count) => self.repeat_last(count),
         }
     }
 
@@ -235,6 +240,41 @@ impl Editor {
         }
     }
 
+    /// The clipboard selections that repeating `record` reads: the register a put uses, and
+    /// registers inserted with `<C-r>` (`<C-r><C-r>`, `<C-r><C-o>`, `<C-r><C-p>`).
+    fn clipboard_reads(&self, record: &RedoRecord) -> Vec<ClipboardSelection> {
+        let mut reads = Vec::new();
+        if let NormalCommand::Action {
+            action: Action::Put(_) | Action::VisualPut { .. },
+            register,
+            ..
+        } = record.command
+            && let Some(selection) = super::clipboard_selection(self.put_register(register))
+        {
+            reads.push(selection);
+        }
+        let is_ctrl = |key: &KeyInput, c: char| key.modifiers().ctrl && key.code() == Key::Char(c);
+        let mut keys = record.inserted.iter();
+        while let Some(key) = keys.next() {
+            if !is_ctrl(key, 'r') {
+                continue;
+            }
+            let mut name = keys.next();
+            while name.is_some_and(|k| is_ctrl(k, 'r') || is_ctrl(k, 'o') || is_ctrl(k, 'p')) {
+                name = keys.next();
+            }
+            if let Some(selection) = name
+                .and_then(|k| k.plain_char())
+                .and_then(RegisterName::from_char)
+                .and_then(super::clipboard_selection)
+                && !reads.contains(&selection)
+            {
+                reads.push(selection);
+            }
+        }
+        reads
+    }
+
     /// `.` (`:help .`): repeats the last change; a count replaces the original one.
     pub(super) fn repeat_last(&mut self, count: Option<Count>) {
         let Some(mut record) = self.redo.clone() else {
@@ -245,6 +285,13 @@ impl Editor {
             // `.` inside a repeated change would repeat forever.
             self.fail();
             return;
+        }
+        // The keys of a change are run at once, so the clipboard text they read must be
+        // there before they start (gap G5).
+        for selection in self.clipboard_reads(&record) {
+            if self.wait_for_clipboard(selection, Resume::Repeat(count)) {
+                return;
+            }
         }
         let mut command = record.command;
         if let Some(count) = count {
@@ -286,6 +333,7 @@ impl Editor {
         self.recording = Some(Recording {
             register,
             keys: Vec::new(),
+            sensitive: false,
         });
         self.redraw = true;
     }
@@ -297,13 +345,16 @@ impl Editor {
         };
         recording.keys.pop();
         let text = encode_keys(&recording.keys);
-        self.registers.set_recording(recording.register, &text);
+        self.registers
+            .set_recording(recording.register, &text, recording.sensitive);
         self.redraw = true;
     }
 
     fn record_macro_key(&mut self, key: KeyInput) {
+        let sensitive = self.in_skip_listed_buffer();
         if let Some(recording) = self.recording.as_mut() {
             recording.keys.push(key);
+            recording.sensitive |= sensitive;
         }
     }
 

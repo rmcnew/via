@@ -262,6 +262,36 @@ fn sentence(text: &Text, from: Position, forward: bool) -> Position {
     find_sentence(text, from, forward, 1).unwrap_or(from)
 }
 
+/// Runs `count` steps of a loop whose state is a position and a flag that flips each step, as
+/// the sentence objects' loops are (Vim's `current_sent()`). Once two steps bring the state
+/// back to where it was, as at the end of the text, the rest of the count would only repeat
+/// them, so only whether an odd step is left matters; a count of 999999999 then costs as
+/// little as the text is long.
+fn alternate(
+    mut cur: Position,
+    mut flag: bool,
+    count: usize,
+    mut step: impl FnMut(Position, bool) -> Position,
+) -> (Position, bool) {
+    let mut left = count;
+    let mut cycle_start: Option<(Position, bool)> = None;
+    while left > 0 {
+        if flag {
+            if cycle_start == Some((cur, flag)) {
+                left %= 2;
+                if left == 0 {
+                    break;
+                }
+            }
+            cycle_start = Some((cur, flag));
+        }
+        cur = step(cur, flag);
+        flag = !flag;
+        left -= 1;
+    }
+    (cur, flag)
+}
+
 /// `is`, `as` (Vim's `current_sent()`).
 fn current_sentence(
     ctx: &ObjectContext<'_>,
@@ -292,27 +322,33 @@ fn current_sentence(
         false
     };
     let ncount = if include {
-        count * 2
+        count.saturating_mul(2)
     } else if start_blank {
         count - 1
     } else {
         count
     };
     if ncount > 0 {
-        // Vim's `findsent_forward(ncount, TRUE)`.
-        let mut at_start = true;
-        for i in (0..ncount).rev() {
-            cur = sentence(text, cur, true);
+        // Vim's `findsent_forward(ncount, TRUE)`: every step but the last moves back one
+        // character after finding the start of a sentence; the last always does.
+        let back = |pos: Position| {
+            let mut w = Walker::new(text, pos);
+            w.decl();
+            w.pos
+        };
+        let (before_last, at_start) = alternate(cur, true, ncount - 1, |cur, at_start| {
+            let next = sentence(text, cur, true);
             if at_start {
-                cur = find_first_blank(text, cur);
+                back(find_first_blank(text, next))
+            } else {
+                next
             }
-            if i == 0 || at_start {
-                let mut w = Walker::new(text, cur);
-                w.decl();
-                cur = w.pos;
-            }
-            at_start = !at_start;
+        });
+        cur = sentence(text, before_last, true);
+        if at_start {
+            cur = find_first_blank(text, cur);
         }
+        cur = back(cur);
     } else {
         let mut w = Walker::new(text, cur);
         w.decl();
@@ -369,7 +405,11 @@ fn extend_sentence(
     let start_pos = cursor;
     let mut pos = start_pos;
     let mut cur = sentence(text, cursor, true);
-    let count = if include { count * 2 } else { count };
+    let count = if include {
+        count.saturating_mul(2)
+    } else {
+        count
+    };
     if start_pos < anchor {
         let mut at_start = true;
         while pos < cur {
@@ -389,7 +429,7 @@ fn extend_sentence(
                 cur = sentence(text, cur, true);
             }
         }
-        for _ in 0..count {
+        (cur, _) = alternate(cur, at_start, count, |mut cur, at_start| {
             if at_start {
                 cur = find_first_blank(text, cur);
             }
@@ -397,8 +437,8 @@ fn extend_sentence(
             if !at_start || (!include && !is_white(c)) {
                 cur = sentence(text, cur, false);
             }
-            at_start = !at_start;
-        }
+            cur
+        });
     } else {
         let mut w = Walker::new(text, pos);
         w.incl();
@@ -421,14 +461,15 @@ fn extend_sentence(
                 start_pos
             };
         }
-        for _ in 0..count {
-            cur = find_first_blank(text, cur);
+        (cur, _) = alternate(cur, at_start, count, |cur, at_start| {
+            let cur = find_first_blank(text, cur);
             let c = Walker::new(text, cur).gchar();
             if !at_start || (!include && !is_white(c)) {
-                cur = sentence(text, cur, true);
+                sentence(text, cur, true)
+            } else {
+                cur
             }
-            at_start = !at_start;
-        }
+        });
     }
     ObjectSelection {
         start: anchor,
@@ -1066,7 +1107,10 @@ fn current_tag(
     let mut candidates = enclosing.into_iter().filter(|p| !already(p));
     let mut chosen = None;
     for _ in 0..count {
-        chosen = candidates.next().or(chosen);
+        match candidates.next() {
+            Some(candidate) => chosen = Some(candidate),
+            None => break,
+        }
     }
     let (os, oe, cs, ce) = *chosen.ok_or(ObjectError)?;
     let (start, end) = if include { (os, ce) } else { (oe, cs) };

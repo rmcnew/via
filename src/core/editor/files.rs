@@ -17,6 +17,7 @@ use crate::core::keymap::{Key, KeyInput};
 use crate::core::location::{EnvPath, Location};
 use crate::core::options::{OptionId, OptionValue};
 use crate::core::text::{ByteIdx, Edit, LineIdx, Text};
+use crate::core::undo::UndoSeq;
 
 use super::{Editor, MessageKind};
 
@@ -40,6 +41,8 @@ pub(super) enum AfterWrite {
 pub(super) struct PendingWrite {
     buffer: BufferId,
     revision: Revision,
+    /// The undo state written, or `None` if 'undolevels' keeps no history.
+    state: Option<UndoSeq>,
     location: Location,
     /// The buffer's own file, rather than another one (`:w {file}`).
     own_file: bool,
@@ -276,9 +279,14 @@ impl Editor {
         }
         let format = self.save_format();
         let converted = format.encoding != Encoding::Utf8 && !self.flag_option(OptionId::Binary);
+        // The text written is a state of the undo tree, which becomes the save point: changes
+        // being grouped (as after `<C-o>`) end their undo step here.
+        self.commit_undo();
         let Some(buf) = self.buffers.get(buffer) else {
             return;
         };
+        let tree = buf.undo_tree();
+        let state = (!tree.has_pending() && !tree.has_unrecorded()).then(|| tree.current());
         let text = buf.text().clone();
         let lines = if text.is_empty() && !format.final_newline {
             0
@@ -299,6 +307,7 @@ impl Editor {
         self.pending_write = Some(PendingWrite {
             buffer,
             revision,
+            state,
             location: target,
             own_file,
             format,
@@ -353,6 +362,10 @@ impl Editor {
                 .set(OptionId::ReadOnly, OptionValue::Bool(false));
             if buf.revision() == revision {
                 buf.undo_tree_mut().mark_saved();
+            } else if let Some(state) = pending.state {
+                // Changed while it was written: undoing back to the text written makes the
+                // buffer unmodified again.
+                buf.undo_tree_mut().mark_saved_at(state);
             }
             let saved = !buf.is_modified();
             let was_new = matches!(buf.load_state(), LoadState::New | LoadState::NoFile);
@@ -384,7 +397,19 @@ impl Editor {
         self.info(text);
         self.redraw = true;
         if let AfterWrite::Quit { force } = pending.then {
-            self.quit(force);
+            // Vim writes before it takes another key; here keys typed during the write may
+            // have changed the text, and quitting (even with `!`) would lose that change.
+            let changed = self
+                .buffers
+                .get(buffer)
+                .is_some_and(|b| b.revision() != revision);
+            if changed {
+                self.error(format!(
+                    "vied: \"{name}\" was changed while it was written; not quitting"
+                ));
+            } else {
+                self.quit(force);
+            }
         }
     }
 
@@ -584,6 +609,7 @@ impl Editor {
         if !self.reloading.contains(&buffer) {
             self.reloading.push(buffer);
         }
+        self.read_wait_interrupted = false;
         self.effects.push(Effect::LoadFile {
             buffer,
             location,
@@ -612,7 +638,7 @@ impl Editor {
             if *buf.text() != file.text {
                 self.commit_undo();
                 let replace = Edit::new(ByteIdx::ZERO..ByteIdx::new(old_len), file.text.contents());
-                let _ = self.apply_edits(vec![replace]);
+                let _ = self.apply_transaction(vec![replace]);
                 self.commit_undo();
             }
             if let Some(buf) = self.buffers.get_mut(buffer) {
@@ -835,6 +861,7 @@ mod tests {
         let ServiceMessage::FileLoaded { result, .. } = loaded(text, metadata) else {
             unreachable!("loaded() builds FileLoaded");
         };
+        crate::core::editor::tests::classify(editor, buffer);
         let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
             buffer,
             result,
@@ -956,6 +983,52 @@ mod tests {
         let request = write_request(&keys(&mut editor, "x:w<CR>")).expect("a write");
         let _ = keys(&mut editor, "x");
         let _ = answer_write(&mut editor, &request, written(6, false));
+        assert!(modified(&editor));
+    }
+
+    #[test]
+    fn undoing_a_change_made_while_writing_returns_to_the_saved_state() {
+        // Regression: the save point was skipped when the text changed during the write.
+        let mut editor = open("one\ntwo");
+        let request = write_request(&keys(&mut editor, "x:w<CR>")).expect("a write");
+        let _ = keys(&mut editor, "x");
+        let _ = answer_write(&mut editor, &request, written(6, false));
+        assert!(modified(&editor));
+        let _ = keys(&mut editor, "u");
+        assert_eq!(text(&editor), "ne\ntwo");
+        assert!(!modified(&editor), "the text written is the save point");
+        let _ = keys(&mut editor, "u");
+        assert!(modified(&editor));
+    }
+
+    #[test]
+    fn a_write_from_insert_mode_saves_the_text_typed_so_far() {
+        // Regression: `<C-o>:w` wrote the changes being grouped but marked the state before
+        // them as saved.
+        let mut editor = open("one");
+        let request = write_request(&keys(&mut editor, "Aab<C-o>:w<CR>")).expect("a write");
+        assert_eq!(request.text.contents(), "oneab");
+        let _ = answer_write(&mut editor, &request, written(6, false));
+        let _ = keys(&mut editor, "<Esc>");
+        assert!(!modified(&editor), "the file has the text typed");
+        let _ = keys(&mut editor, "u");
+        assert_eq!(text(&editor), "one");
+        assert!(modified(&editor));
+    }
+
+    #[test]
+    fn wq_bang_does_not_quit_when_the_text_changed_during_the_write() {
+        // Regression: `:wq!` quit and lost a change made while it was written.
+        let mut editor = open("one");
+        let request = write_request(&keys(&mut editor, ":wq!<CR>")).expect("a write");
+        let _ = keys(&mut editor, "x");
+        let effects = answer_write(&mut editor, &request, written(4, false));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Exit(_))));
+        assert_eq!(
+            message(&editor),
+            "vied: \"/test/file.txt\" was changed while it was written; not quitting"
+        );
+        assert_eq!(text(&editor), "ne");
         assert!(modified(&editor));
     }
 
@@ -1280,7 +1353,10 @@ mod tests {
         assert!(!effects.contains(&Effect::UnwatchFile { buffer: first }));
         let second = editor.window().buffer();
         assert_ne!(first, second);
+        // Keys typed while the other file is read wait for it, as Vim reads it first.
         let _ = keys(&mut editor, ":q<CR>");
+        assert_eq!(editor.window().buffer(), second);
+        answer_load(&mut editor, &effects, "other", metadata());
         assert_eq!(
             message(&editor),
             "E162: No write since last change for buffer \"/test/file.txt\""
@@ -1311,7 +1387,10 @@ mod tests {
             editor.buffer(first).map(Buffer::load_state),
             Some(LoadState::NotLoaded)
         );
-        // Returning reads the first file again, in its own buffer.
+        // Interrupting the read lets keys run again; returning reads the first file again,
+        // in its own buffer.
+        let _ = keys(&mut editor, "<C-c>");
+        assert_eq!(message(&editor), "Interrupted");
         let effects = keys(&mut editor, ":e /test/./file.txt<CR>");
         assert_eq!(editor.window().buffer(), first);
         assert!(effects.contains(&Effect::LoadFile {

@@ -21,10 +21,12 @@ const UNPROTECTED_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Editor {
     /// Turns the transactions applied while handling an event into journal batches. Buffers
-    /// without a file have no recovery data.
+    /// without a file have no recovery data. A buffer's transactions wait until its file has
+    /// been classified, so that text from a file on the skip list never reaches persistent
+    /// storage (G26).
     pub(super) fn collect_journal(&mut self) {
         for (buffer, buf) in &mut self.buffers {
-            if !buf.has_journal() {
+            if !buf.has_journal() || (buf.location().is_some() && !buf.is_classified()) {
                 continue;
             }
             let (records, seq) = buf.take_journal();
@@ -358,6 +360,7 @@ mod tests {
                 _ => None,
             })
             .expect("a file is read");
+        crate::core::editor::tests::classify(&mut editor, buffer);
         let effects = editor.handle(Event::Service(ServiceMessage::FileLoaded {
             buffer,
             result: Ok(LoadedFile {
@@ -494,6 +497,61 @@ mod tests {
             journals(&keys(&mut editor, "x"))
                 .iter()
                 .all(|b| b.skip_listed)
+        );
+    }
+
+    #[test]
+    fn a_buffer_is_journaled_only_once_its_file_is_classified() {
+        // Regression: text typed after `:w {file}` named a buffer was journaled to persistent
+        // storage before the file service said the file is on the skip list.
+        let mut editor = Editor::new(EditorConfig::default(), Arc::new(ManualClock::default()));
+        let buffer = editor.window().buffer();
+        assert!(journals(&keys(&mut editor, "isecret<Esc>")).is_empty());
+        let effects = keys(&mut editor, ":w /tmp/key.txt<CR>");
+        assert!(effects.iter().any(|e| matches!(e, Effect::WriteFile(_))));
+        assert!(
+            journals(&keys(&mut editor, "x")).is_empty(),
+            "held until the file is classified"
+        );
+        let effects = editor.handle(Event::Service(ServiceMessage::FileClassified {
+            buffer,
+            location: location("/tmp/key.txt"),
+            skip_listed: true,
+        }));
+        let batches = journals(&effects);
+        assert_eq!(batches.len(), 1);
+        let batch = batches.first().expect("one batch");
+        assert!(batch.skip_listed);
+        assert_eq!(batch.records.len(), 1, "the held change");
+        assert_eq!(batch.text.contents(), "secre");
+    }
+
+    #[test]
+    fn a_file_not_yet_classified_may_be_on_the_skip_list() {
+        let mut editor = Editor::new(EditorConfig::default(), Arc::new(ManualClock::default()));
+        let effects = editor.open(vec![location(PATH)]);
+        let buffer = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::LoadFile { buffer, .. } => Some(*buffer),
+                _ => None,
+            })
+            .expect("a file is read");
+        assert!(
+            editor
+                .buffer(buffer)
+                .is_some_and(crate::core::buffer::Buffer::may_be_skip_listed),
+            "not classified yet"
+        );
+        let _ = editor.handle(Event::Service(ServiceMessage::FileClassified {
+            buffer,
+            location: location(PATH),
+            skip_listed: false,
+        }));
+        assert!(
+            !editor
+                .buffer(buffer)
+                .is_some_and(crate::core::buffer::Buffer::may_be_skip_listed)
         );
     }
 
@@ -676,6 +734,7 @@ mod tests {
             effects.iter().any(|e| matches!(e, Effect::LoadFile { .. })),
             "the file is read again"
         );
+        crate::core::editor::tests::classify(&mut editor, buffer);
         let effects = editor.handle(Event::Service(ServiceMessage::FileLoaded {
             buffer,
             result: Ok(LoadedFile {

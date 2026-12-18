@@ -67,6 +67,11 @@ use visual::VisualState;
 /// huge paste cannot grow it without limit.
 pub const MAX_COMMAND_LINE: usize = 64 * 1024;
 
+/// The most text one command may make by repeating text a count of times (`999999999p`).
+/// More fails with Vim's E1240 instead: running out of memory would end vied at once, without
+/// restoring the terminal or journaling the last edits.
+pub const MAX_REPEATED_BYTES: usize = 256 * 1024 * 1024;
+
 /// The longest the editor runs queued keys (from macros and repeats) before it returns to the
 /// event loop, so that the screen updates and typed keys are read (plan M1.9).
 pub const TYPEAHEAD_SLICE: Duration = Duration::from_millis(8);
@@ -202,6 +207,8 @@ impl Default for EditorConfig {
 #[derive(Debug, Clone)]
 struct ClipboardWait {
     selection: ClipboardSelection,
+    /// The read this command waits for; a late answer to an earlier read is ignored.
+    request: u64,
     /// What to run once the text has arrived.
     resume: repeat::Resume,
 }
@@ -251,8 +258,13 @@ pub struct Editor {
     interrupt: Option<Arc<AtomicBool>>,
     clipboard_access: ClipboardAccess,
     clipboard_wait: Option<ClipboardWait>,
-    /// The clipboard selection read for the command now running, so that it is read once.
-    clipboard_fresh: Option<ClipboardSelection>,
+    /// The number of the last clipboard read requested.
+    clipboard_requests: u64,
+    /// The clipboard selections read for the command now running, so that each is read once.
+    clipboard_fresh: Vec<ClipboardSelection>,
+    /// `<C-c>` stopped holding keys while the window's file is read; edits are still refused
+    /// until it has been read.
+    read_wait_interrupted: bool,
     /// Service messages that change buffers, deferred while a command waits for the clipboard.
     deferred: Vec<ServiceMessage>,
     /// The current command failed (Vim beeps); a running macro stops.
@@ -329,7 +341,9 @@ impl Editor {
             interrupt: config.interrupt,
             clipboard_access: config.clipboard,
             clipboard_wait: None,
-            clipboard_fresh: None,
+            clipboard_requests: 0,
+            clipboard_fresh: Vec::new(),
+            read_wait_interrupted: false,
             deferred: Vec::new(),
             failed: false,
             line_undo: None,
@@ -403,6 +417,7 @@ impl Editor {
             bytes: 0,
             total: None,
         });
+        self.read_wait_interrupted = false;
         Some(Effect::LoadFile {
             buffer,
             location,
@@ -438,8 +453,9 @@ impl Editor {
         match event {
             Event::Terminal(TerminalEvent::Key(key)) => self.handle_key(key),
             Event::Terminal(TerminalEvent::Paste(text)) => {
-                if self.clipboard_wait.is_some() {
-                    // Held like keys, so that nothing changes under a waiting command.
+                if self.holds_input() {
+                    // Held like keys, so that nothing changes under a waiting command or a
+                    // file being read.
                     self.typeahead.hold_paste(text);
                 } else {
                     self.handle_paste(&text);
@@ -752,15 +768,30 @@ impl Editor {
         self.flag_option(OptionId::StartOfLine)
     }
 
+    /// The register an unnamed delete or put uses: with both `unnamed` and `unnamedplus` in
+    /// 'clipboard', `+` prevails (Vim's adjust_clip_reg()).
     fn clipboard_option(&self) -> ClipboardOption {
-        let items = self.list_option(OptionId::Clipboard);
-        if items.iter().any(|i| i == "unnamedplus") {
-            ClipboardOption::UnnamedPlus
-        } else if items.iter().any(|i| i == "unnamed") {
-            ClipboardOption::Unnamed
-        } else {
-            ClipboardOption::None
+        match self.clipboard_flags() {
+            (_, true) => ClipboardOption::UnnamedPlus,
+            (true, false) => ClipboardOption::Unnamed,
+            (false, false) => ClipboardOption::None,
         }
+    }
+
+    /// Whether 'clipboard' holds `unnamed` and `unnamedplus`.
+    fn clipboard_flags(&self) -> (bool, bool) {
+        let items = self.list_option(OptionId::Clipboard);
+        (
+            items.iter().any(|i| i == "unnamed"),
+            items.iter().any(|i| i == "unnamedplus"),
+        )
+    }
+
+    /// Returns `true` if the window's buffer is on the persistence skip list (design §18), or
+    /// may be because its file has not been classified yet.
+    fn in_skip_listed_buffer(&self) -> bool {
+        self.current_buffer()
+            .is_some_and(Buffer::may_be_skip_listed)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -769,16 +800,96 @@ impl Editor {
 
     fn handle_key(&mut self, key: KeyInput) {
         self.redraw = true;
-        if self.clipboard_wait.is_some() {
-            if key == KeyInput::ctrl('c') {
+        if self.holds_input() {
+            if key != KeyInput::ctrl('c') {
+                self.typeahead.push_typed(key);
+            } else if self.clipboard_wait.is_some() {
                 self.cancel_clipboard_wait();
             } else {
-                self.typeahead.push_typed(key);
+                self.interrupt_read_wait();
             }
             return;
         }
         self.typeahead.push_typed(key);
         self.run_typeahead();
+    }
+
+    /// Returns `true` while the window's file is being read or read again. Vim reads a file
+    /// before it takes the next key, so keys typed meanwhile wait: an edit made to the text
+    /// being replaced would be lost.
+    fn reading_window_file(&self) -> bool {
+        let id = self.window.buffer();
+        self.reloading.contains(&id)
+            || self
+                .buffers
+                .get(id)
+                .is_some_and(|b| matches!(b.load_state(), LoadState::Loading { .. }))
+    }
+
+    /// Returns `true` while typed keys and pastes wait: for the clipboard (gap G5), or for
+    /// the window's file to be read.
+    fn holds_input(&self) -> bool {
+        self.clipboard_wait.is_some() || (!self.read_wait_interrupted && self.reading_window_file())
+    }
+
+    /// `<C-c>` while the window's file is read: the keys typed meanwhile are dropped, and
+    /// keys are taken again, but the text cannot be changed until it has been read.
+    fn interrupt_read_wait(&mut self) {
+        self.read_wait_interrupted = true;
+        self.typeahead.clear();
+        self.parser.reset();
+        self.info("Interrupted");
+    }
+
+    /// Runs the keys held while the window's file was read, once it has been.
+    fn after_read(&mut self) {
+        if !self.reading_window_file() {
+            self.read_wait_interrupted = false;
+        }
+        if !self.holds_input() {
+            self.run_typeahead();
+        }
+    }
+
+    /// Returns `false`, with Vim's E1240, if `count` copies of `bytes` bytes are more than
+    /// [`MAX_REPEATED_BYTES`].
+    pub(super) fn check_repeated_size(&mut self, bytes: usize, count: usize) -> bool {
+        if bytes
+            .checked_mul(count)
+            .is_some_and(|total| total <= MAX_REPEATED_BYTES)
+        {
+            return true;
+        }
+        self.text_too_long();
+        false
+    }
+
+    /// Reports that a command would make too much text (Vim's E1240).
+    pub(super) fn text_too_long(&mut self) {
+        self.error("E1240: Resulting text too long");
+        self.fail();
+    }
+
+    /// Returns `false`, with a message, if the window's buffer cannot be changed because its
+    /// file has not been read yet.
+    pub(super) fn check_read(&mut self) -> bool {
+        let id = self.window.buffer();
+        let Some(buf) = self.buffers.get(id) else {
+            return false;
+        };
+        let name = buf.display_name();
+        let text = if self.reloading.contains(&id)
+            || matches!(buf.load_state(), LoadState::Loading { .. })
+        {
+            format!("vied: \"{name}\" is still being read")
+        } else if buf.load_state() == LoadState::NotLoaded {
+            format!("vied: \"{name}\" has not been read; use :e to read it")
+        } else {
+            return true;
+        };
+        self.error(text);
+        self.fail();
+        false
     }
 
     /// Runs one key in the current mode.
@@ -865,10 +976,13 @@ impl Editor {
             {
                 self.deferred.push(message);
             }
-            ServiceMessage::FileLoaded { buffer, result } => match result {
-                Ok(file) => self.file_loaded(buffer, file),
-                Err(failure) => self.load_failed(buffer, &failure),
-            },
+            ServiceMessage::FileLoaded { buffer, result } => {
+                match result {
+                    Ok(file) => self.file_loaded(buffer, file),
+                    Err(failure) => self.load_failed(buffer, &failure),
+                }
+                self.after_read();
+            }
             ServiceMessage::FileWritten {
                 buffer,
                 revision,
@@ -896,8 +1010,12 @@ impl Editor {
                     format!("vied: the {service} is busy; try again"),
                 );
             }
-            ServiceMessage::ClipboardText { selection, text } => {
-                self.clipboard_arrived(selection, text);
+            ServiceMessage::ClipboardText {
+                selection,
+                request,
+                text,
+            } => {
+                self.clipboard_arrived(selection, request, text);
             }
             ServiceMessage::ClipboardWriteFailed { selection, text } => {
                 // No clipboard is reachable: from now on the terminal carries the text, and
@@ -1098,16 +1216,54 @@ impl Editor {
         }
     }
 
+    /// The register a put reads. 'clipboard' routes an unnamed put to `+` or `*`, except when
+    /// the unnamed register holds text from a buffer on the skip list, which was not sent to
+    /// the system clipboard (see [`Editor::store_register`]).
+    fn put_register(&self, register: Option<RegisterName>) -> RegisterName {
+        let unnamed = matches!(register, None | Some(RegisterName::Unnamed));
+        if unnamed && self.registers.is_sensitive(RegisterName::Unnamed) {
+            return RegisterName::Unnamed;
+        }
+        self.resolve_register(register)
+            .unwrap_or(RegisterName::Unnamed)
+    }
+
     /// Stores yanked or deleted text, and sends text for `+` and `*` to the system clipboard.
+    ///
+    /// As in Vim's op_yank(), a yank into no named register fills register 0 and is copied to
+    /// `*` and `+` as 'clipboard' asks; a delete goes to the register 'clipboard' names. Text
+    /// from a buffer on the persistence skip list goes to the system clipboard only when `+`
+    /// or `*` is named: clipboard managers often keep a history on disk (design §18, G26).
     fn store_register(
         &mut self,
         register: Option<RegisterName>,
         value: RegisterValue,
         reason: WriteReason,
     ) {
-        let name = self.resolve_register(register);
-        let sensitive = self.current_buffer().is_some_and(Buffer::is_skip_listed);
+        let sensitive = self.in_skip_listed_buffer();
         let value = value.with_sensitive(sensitive);
+        let unnamed = matches!(register, None | Some(RegisterName::Unnamed));
+        let (star, plus) = self.clipboard_flags();
+        if unnamed && (star || plus) {
+            if sensitive {
+                let _ = self.registers.write(None, value, reason);
+                return;
+            }
+            if reason == WriteReason::Yank {
+                let _ = self.registers.write(None, value.clone(), reason);
+                for (wanted, name) in [
+                    (star, RegisterName::Selection),
+                    (plus, RegisterName::Clipboard),
+                ] {
+                    if wanted {
+                        self.registers.set_clipboard(name, value.clone());
+                        self.send_clipboard(name);
+                    }
+                }
+                return;
+            }
+        }
+        let name = self.resolve_register(register);
         if let Some(clipboard) = self.registers.write(name, value, reason) {
             self.send_clipboard(clipboard);
         }
@@ -1152,11 +1308,30 @@ impl Editor {
         let Some(selection) = clipboard_selection(register) else {
             return false;
         };
-        if self.clipboard_fresh == Some(selection) {
+        self.wait_for_clipboard(selection, resume)
+    }
+
+    /// Returns `true` if `selection` must first be read; then a read has been requested and
+    /// `resume` runs when the text arrives.
+    fn wait_for_clipboard(
+        &mut self,
+        selection: ClipboardSelection,
+        resume: repeat::Resume,
+    ) -> bool {
+        if self.clipboard_access != ClipboardAccess::ReadWrite
+            || self.clipboard_fresh.contains(&selection)
+        {
             return false;
         }
-        self.clipboard_wait = Some(ClipboardWait { selection, resume });
-        self.effects.push(Effect::ReadClipboard { selection });
+        self.clipboard_requests = self.clipboard_requests.wrapping_add(1);
+        let request = self.clipboard_requests;
+        self.clipboard_wait = Some(ClipboardWait {
+            selection,
+            request,
+            resume,
+        });
+        self.effects
+            .push(Effect::ReadClipboard { selection, request });
         self.effects.push(Effect::SetTimer {
             id: CLIPBOARD_TIMER,
             after: CLIPBOARD_TIMEOUT,
@@ -1164,8 +1339,17 @@ impl Editor {
         true
     }
 
-    fn clipboard_arrived(&mut self, selection: ClipboardSelection, text: Option<ClipboardText>) {
-        let Some(wait) = self.clipboard_wait.take_if(|w| w.selection == selection) else {
+    fn clipboard_arrived(
+        &mut self,
+        selection: ClipboardSelection,
+        request: u64,
+        text: Option<ClipboardText>,
+    ) {
+        // An answer to a read that timed out is late: the command it was for has run.
+        let Some(wait) = self
+            .clipboard_wait
+            .take_if(|w| w.request == request && w.selection == selection)
+        else {
             return;
         };
         self.effects.push(Effect::CancelTimer {
@@ -1198,16 +1382,29 @@ impl Editor {
             // Like any interrupt, `<C-c>` also drops the keys typed while waiting.
             self.typeahead.clear();
             self.parser.reset();
+            self.clipboard_fresh.clear();
             self.info("Interrupted");
+            if self.mode == Mode::InsertNormal {
+                // The command `<C-o>` ran did not finish; Insert mode continues.
+                self.resume_insert();
+            }
             self.run_deferred();
             self.run_typeahead();
         }
     }
 
     fn resume_after_clipboard(&mut self, selection: ClipboardSelection, resume: repeat::Resume) {
-        self.clipboard_fresh = Some(selection);
+        // A command that reads both selections (a `.`) waits for each in turn; the ones read
+        // already are not read again.
+        self.clipboard_fresh.push(selection);
         self.run_resume(resume);
-        self.clipboard_fresh = None;
+        if self.clipboard_wait.is_none() {
+            self.clipboard_fresh.clear();
+            if self.mode == Mode::InsertNormal {
+                // The command run with `<C-o>` has finished.
+                self.resume_insert();
+            }
+        }
         self.after_key();
         self.run_deferred();
         self.run_typeahead();
@@ -1228,6 +1425,17 @@ impl Editor {
     /// the change list, and the cursor. Returns `None`, with an error message, if the buffer
     /// could not be changed.
     fn apply_edits(&mut self, edits: Vec<Edit>) -> Option<ChangeSet> {
+        if !self.check_read() {
+            return None;
+        }
+        let change = self.apply_transaction(edits)?;
+        self.warn_if_readonly();
+        Some(change)
+    }
+
+    /// Applies `edits` as [`Editor::apply_edits`] does, but without its checks and warnings:
+    /// for replacing the text with the file read again.
+    fn apply_transaction(&mut self, edits: Vec<Edit>) -> Option<ChangeSet> {
         let transaction = Transaction::new(edits);
         if transaction.is_noop() {
             return None;
@@ -1247,9 +1455,6 @@ impl Editor {
             Ok(change) => {
                 buf.undo_tree_mut().record(&change, cursor, now);
                 self.after_change(id, &change, true);
-                if !self.reloading.contains(&id) {
-                    self.warn_if_readonly();
-                }
                 Some(change)
             }
             Err(error) => {

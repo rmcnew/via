@@ -80,6 +80,9 @@ impl Editor {
         &mut self,
         plan: impl FnOnce(&mut crate::core::undo::UndoTree) -> UndoPlan,
     ) -> Option<UndoPlan> {
+        if !self.check_read() {
+            return None;
+        }
         let buf = self.buffers.get_mut(self.window.buffer())?;
         Some(plan(buf.undo_tree_mut()))
     }

@@ -8,6 +8,19 @@ use crate::core::keymap::{NotationContext, parse_keys};
 use crate::core::location::EnvPath;
 use crate::core::text::ByteCol;
 
+/// Sends the file service's answer that a buffer's file is not on the skip list, which comes
+/// before the result of reading it.
+pub(super) fn classify(editor: &mut Editor, buffer: BufferId) {
+    let Some(location) = editor.buffer(buffer).and_then(|b| b.location().cloned()) else {
+        return;
+    };
+    let _ = editor.handle(Event::Service(ServiceMessage::FileClassified {
+        buffer,
+        location,
+        skip_listed: false,
+    }));
+}
+
 pub(super) fn editor_with(text: &str, width: u16, height: u16) -> (Editor, BufferId) {
     let config = EditorConfig {
         width,
@@ -28,6 +41,7 @@ pub(super) fn editor_with(text: &str, width: u16, height: u16) -> (Editor, Buffe
         },
         bytes: u64::try_from(text.len()).unwrap_or(0),
     };
+    classify(&mut editor, buffer);
     let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
         buffer,
         result: Ok(file),
@@ -253,6 +267,7 @@ fn load_messages_follow_vim() {
     let Some(Effect::LoadFile { buffer, .. }) = effects.first().cloned() else {
         panic!("load effect");
     };
+    classify(&mut editor, buffer);
     let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
         buffer,
         result: Err(LoadFailure {
@@ -285,6 +300,7 @@ fn dos_and_latin1_files_are_flagged() {
         read_only: true,
         ..FileMetadata::default()
     };
+    classify(&mut editor, buffer);
     let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
         buffer,
         result: Ok(LoadedFile {
@@ -317,6 +333,7 @@ fn errors_stay_until_a_key_is_pressed() {
         metadata: FileMetadata::default(),
         bytes: 1,
     };
+    classify(&mut editor, buffer);
     let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
         buffer,
         result: Ok(file),
@@ -383,6 +400,7 @@ fn a_busy_file_service_leaves_the_buffer_unread_with_an_error() {
     let Some(Effect::LoadFile { buffer, .. }) = effects.first().cloned() else {
         panic!("load effect");
     };
+    classify(&mut editor, buffer);
     let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
         buffer,
         result: Err(LoadFailure {
@@ -412,6 +430,7 @@ fn files_over_the_size_limit_fail_with_a_message() {
     let Some(Effect::LoadFile { buffer, .. }) = effects.first().cloned() else {
         panic!("load effect");
     };
+    classify(&mut editor, buffer);
     let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
         buffer,
         result: Err(LoadFailure {
@@ -549,6 +568,7 @@ mod m1 {
             },
             bytes: u64::try_from(text.len()).unwrap_or(0),
         };
+        classify(&mut editor, buffer);
         let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
             buffer,
             result: Ok(file),
@@ -686,7 +706,8 @@ mod m1 {
         let mut editor = clipboard_editor(ClipboardAccess::ReadWrite);
         let effects = keys(&mut editor, "\"+p");
         assert!(effects.contains(&Effect::ReadClipboard {
-            selection: ClipboardSelection::Clipboard
+            selection: ClipboardSelection::Clipboard,
+            request: 1,
         }));
         assert!(effects.contains(&Effect::SetTimer {
             id: CLIPBOARD_TIMER,
@@ -697,6 +718,7 @@ mod m1 {
         assert_eq!(contents(&editor), "abc");
         let _ = editor.handle(Event::Service(ServiceMessage::ClipboardText {
             selection: ClipboardSelection::Clipboard,
+            request: 1,
             text: Some(ClipboardText::new("XY".to_string())),
         }));
         assert_eq!(contents(&editor), "aXbc", "the put, then the typed x");
@@ -723,6 +745,7 @@ mod m1 {
         // A late answer changes nothing.
         let _ = editor.handle(Event::Service(ServiceMessage::ClipboardText {
             selection: ClipboardSelection::Clipboard,
+            request: 1,
             text: Some(ClipboardText::new("late".to_string())),
         }));
         assert_eq!(contents(&editor), "abca");
@@ -740,6 +763,7 @@ mod m1 {
         );
         let _ = editor.handle(Event::Service(ServiceMessage::ClipboardText {
             selection: ClipboardSelection::Clipboard,
+            request: 1,
             text: Some(ClipboardText::new("late".to_string())),
         }));
         assert_eq!(contents(&editor), "abc");
@@ -963,6 +987,322 @@ mod m1 {
         assert!(
             message(&editor).is_some_and(|m| m.contains("E492")),
             "the error from the command that returns to Insert mode is shown"
+        );
+    }
+
+    // Regressions from the M1 code review.
+
+    /// Opens the test file and classifies it, without answering the read.
+    fn open_unread() -> (Editor, BufferId) {
+        let mut editor = Editor::new(EditorConfig::default(), Arc::new(ManualClock::default()));
+        let path = EnvPath::new("/test/file.txt").expect("absolute path");
+        let effects = editor.open(vec![Location::local(path)]);
+        let Some(Effect::LoadFile { buffer, .. }) = effects.first().cloned() else {
+            panic!("opening a file asks to load it");
+        };
+        classify(&mut editor, buffer);
+        (editor, buffer)
+    }
+
+    fn finish_read(editor: &mut Editor, buffer: BufferId, text: &str) {
+        let _ = editor.handle(Event::Service(ServiceMessage::FileLoaded {
+            buffer,
+            result: Ok(LoadedFile {
+                text: Text::from(text),
+                metadata: FileMetadata {
+                    end_of_line: true,
+                    ..FileMetadata::default()
+                },
+                bytes: u64::try_from(text.len()).unwrap_or(0),
+            }),
+        }));
+    }
+
+    fn read_request(effects: &[Effect]) -> u64 {
+        effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::ReadClipboard { request, .. } => Some(*request),
+                _ => None,
+            })
+            .expect("the clipboard is read")
+    }
+
+    fn clipboard_answer(request: u64, text: &str) -> Event {
+        Event::Service(ServiceMessage::ClipboardText {
+            selection: ClipboardSelection::Clipboard,
+            request,
+            text: Some(ClipboardText::new(text.to_string())),
+        })
+    }
+
+    fn register_text(editor: &Editor, name: char) -> Option<String> {
+        editor
+            .registers()
+            .get(RegisterName::from_char(name).expect("a register name"))
+            .map(|value| value.text())
+    }
+
+    /// Sets 'clipboard' (there is no `:set` yet).
+    fn set_clipboard_option(editor: &mut Editor, value: &str) {
+        let _ = editor.options.set_global(
+            OptionId::Clipboard,
+            OptionValue::StringList(
+                value
+                    .split(',')
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            ),
+        );
+    }
+
+    fn selections_set(effects: &[Effect]) -> Vec<ClipboardSelection> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::SetClipboard { selection, .. } => Some(*selection),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keys_typed_while_the_file_is_read_run_after_it() {
+        // Regression (1.1): an edit made while the file was read was replaced by its text.
+        let (mut editor, buffer) = open_unread();
+        let _ = keys(&mut editor, "x");
+        assert_eq!(contents(&editor), "");
+        finish_read(&mut editor, buffer, "abc");
+        assert_eq!(contents(&editor), "bc");
+    }
+
+    #[test]
+    fn ctrl_c_drops_keys_held_for_a_read_and_the_text_cannot_change_until_read() {
+        let (mut editor, buffer) = open_unread();
+        let _ = keys(&mut editor, "ihello<Esc>");
+        let _ = keys(&mut editor, "<C-c>");
+        assert_eq!(message(&editor).as_deref(), Some("Interrupted"));
+        let _ = keys(&mut editor, "x");
+        assert!(
+            message(&editor).is_some_and(|m| m.contains("is still being read")),
+            "{:?}",
+            message(&editor)
+        );
+        let _ = keys(&mut editor, "ihi");
+        assert_eq!(
+            editor.mode(),
+            Mode::Normal,
+            "Insert mode waits for the text"
+        );
+        finish_read(&mut editor, buffer, "abc");
+        assert_eq!(contents(&editor), "abc");
+        assert!(!editor.current_buffer().is_some_and(Buffer::is_modified));
+        let _ = keys(&mut editor, "x");
+        assert_eq!(contents(&editor), "bc", "keys are taken again");
+    }
+
+    #[test]
+    fn keys_typed_while_the_file_is_read_again_run_after_it() {
+        // Regression (1.1): `:e!` replaced the text with the file's after a change typed
+        // meanwhile.
+        let (mut editor, _) = editor_with("abc", 80, 24);
+        let effects = keys(&mut editor, ":e!<CR>");
+        let buffer = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::LoadFile { buffer, .. } => Some(*buffer),
+                _ => None,
+            })
+            .expect("the file is read again");
+        let _ = keys(&mut editor, "x");
+        assert_eq!(contents(&editor), "abc");
+        finish_read(&mut editor, buffer, "new");
+        assert_eq!(contents(&editor), "ew");
+    }
+
+    #[test]
+    fn huge_counts_fail_with_e1240_rather_than_using_up_memory() {
+        // Regression (1.3): these built gigabytes of text.
+        let e1240 = Some("E1240: Resulting text too long".to_string());
+        let (mut editor, _) = editor_with("abc\ndef", 80, 24);
+        let _ = keys(&mut editor, "yl999999999p");
+        assert_eq!(message(&editor), e1240);
+        let _ = keys(&mut editor, "yy999999999p");
+        assert_eq!(message(&editor), e1240);
+        let _ = keys(&mut editor, "V999999999>");
+        assert_eq!(message(&editor), e1240);
+        assert_eq!(contents(&editor), "abc\ndef");
+        let _ = keys(&mut editor, "<Esc>999999999ix<Esc>");
+        assert_eq!(message(&editor), e1240);
+        assert_eq!(contents(&editor), "xabc\ndef", "only the text typed");
+        let _ = keys(&mut editor, "u999999999ox<Esc>");
+        assert_eq!(message(&editor), e1240);
+        assert_eq!(contents(&editor), "abc\nx\ndef", "only the line opened");
+        // Counts that fit still work.
+        let _ = keys(&mut editor, "u3ix<Esc>");
+        assert_eq!(contents(&editor), "xxxabc\ndef");
+    }
+
+    #[test]
+    fn huge_sentence_counts_finish() {
+        // Regression (1.3): these looped once per count, a billion times, when the text ran
+        // out of sentences.
+        let (mut editor, _) = editor_with("", 80, 24);
+        let _ = keys(&mut editor, "999999999)999999999(");
+        let (mut editor, _) = editor_with("One. Two. Three.", 80, 24);
+        let _ = keys(&mut editor, "999999999)");
+        let _ = keys(&mut editor, "0d999999999as");
+        let _ = keys(&mut editor, "u0v999999999is<Esc>0v999999999as<Esc>");
+        assert_eq!(contents(&editor), "One. Two. Three.");
+    }
+
+    #[test]
+    fn a_clipboard_answer_to_an_earlier_request_is_ignored() {
+        // Regression (1.4): a late answer to a read that timed out was taken as the answer to
+        // the next read.
+        let mut editor = clipboard_editor(ClipboardAccess::ReadWrite);
+        let first = read_request(&keys(&mut editor, "\"+p"));
+        let _ = editor.handle(Event::Timer(CLIPBOARD_TIMER));
+        let second = read_request(&keys(&mut editor, "\"+p"));
+        assert_ne!(first, second);
+        let _ = editor.handle(clipboard_answer(first, "old"));
+        assert_eq!(contents(&editor), "abc", "not the answer waited for");
+        let _ = editor.handle(clipboard_answer(second, "new"));
+        assert_eq!(contents(&editor), "anewbc");
+    }
+
+    #[test]
+    fn ctrl_o_put_from_the_clipboard_returns_to_insert_mode_after_the_put() {
+        // Regression (1.4): Insert mode resumed before the clipboard answered, so the put ran
+        // in Insert mode's place. The result is that of the same put from another register.
+        let mut editor = clipboard_editor(ClipboardAccess::ReadWrite);
+        let request = read_request(&keys(&mut editor, "i<C-o>\"+p"));
+        assert_eq!(editor.mode(), Mode::InsertNormal);
+        let _ = keys(&mut editor, "z");
+        let _ = editor.handle(clipboard_answer(request, "XY"));
+        assert_eq!(editor.mode(), Mode::Insert);
+        let mut named = clipboard_editor(ClipboardAccess::ReadWrite);
+        let _ = keys(&mut named, "iXY<Esc>0\"ad2l");
+        let _ = keys(&mut named, "i<C-o>\"apz");
+        assert_eq!(contents(&editor), contents(&named));
+        assert_eq!(cursor(&editor), cursor(&named));
+    }
+
+    #[test]
+    fn repeating_an_insert_of_the_clipboard_reads_it_again() {
+        // Regression (1.4): `.` inserted the clipboard's text from before, or nothing.
+        let mut editor = clipboard_editor(ClipboardAccess::ReadWrite);
+        let request = read_request(&keys(&mut editor, "i<C-r>+"));
+        let _ = editor.handle(clipboard_answer(request, "1"));
+        let _ = keys(&mut editor, "<Esc>");
+        assert_eq!(contents(&editor), "1abc");
+        let request = read_request(&keys(&mut editor, "."));
+        assert_eq!(
+            contents(&editor),
+            "1abc",
+            "the repeat waits for the clipboard"
+        );
+        let _ = editor.handle(clipboard_answer(request, "2"));
+        assert_eq!(contents(&editor), "21abc");
+    }
+
+    /// An editor whose file is on the persistence skip list.
+    fn skip_listed_editor(clipboard: &str) -> Editor {
+        let mut editor = clipboard_editor(ClipboardAccess::ReadWrite);
+        let buffer = editor.window().buffer();
+        let location = editor
+            .current_buffer()
+            .and_then(|b| b.location().cloned())
+            .expect("a file");
+        let _ = editor.handle(Event::Service(ServiceMessage::FileClassified {
+            buffer,
+            location,
+            skip_listed: true,
+        }));
+        set_clipboard_option(&mut editor, clipboard);
+        editor
+    }
+
+    #[test]
+    fn text_from_a_skip_listed_file_is_not_copied_to_the_clipboard_implicitly() {
+        // Regression (2.2): 'clipboard' sent text from files on the skip list to the system
+        // clipboard.
+        let mut editor = skip_listed_editor("unnamed,unnamedplus");
+        let effects = keys(&mut editor, "yl");
+        assert!(selections_set(&effects).is_empty());
+        let effects = keys(&mut editor, "p");
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::ReadClipboard { .. }))
+        );
+        assert_eq!(contents(&editor), "aabc", "the text yanked is put");
+        // Asked for by name, the clipboard is used.
+        let effects = keys(&mut editor, "\"+yl");
+        assert_eq!(selections_set(&effects), [ClipboardSelection::Clipboard]);
+    }
+
+    #[test]
+    fn registers_filled_in_a_skip_listed_file_are_sensitive() {
+        // Regression (2.2): `".`, `":`, and recordings carried no sensitive flag.
+        let typed = "ihi<Esc>:edit<CR>qaxq";
+        let mut editor = skip_listed_editor("");
+        let _ = keys(&mut editor, typed);
+        let mut plain = clipboard_editor(ClipboardAccess::ReadWrite);
+        let _ = keys(&mut plain, typed);
+        for name in ['.', ':', 'a'] {
+            let name = RegisterName::from_char(name).expect("a register name");
+            assert!(editor.registers().is_sensitive(name), "{name:?}");
+            assert!(!plain.registers().is_sensitive(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn deleting_multibyte_text_while_typing_keeps_the_dot_register_whole() {
+        // Regression (3.2): `<BS>`, `<C-w>`, and `<C-u>` took bytes, not characters, off the
+        // text typed.
+        for (typed, expected) in [
+            ("iaéé<BS><Esc>", "aé"),
+            ("iab éé<C-w><Esc>", "ab "),
+            ("iéé<C-u>x<Esc>", "x"),
+            ("ie\u{301}e\u{301}<BS><Esc>", "e\u{301}"),
+        ] {
+            let (mut editor, _) = editor_with("", 80, 24);
+            let _ = keys(&mut editor, typed);
+            assert_eq!(
+                register_text(&editor, '.').as_deref(),
+                Some(expected),
+                "{typed}"
+            );
+        }
+    }
+
+    #[test]
+    fn unnamedplus_yanks_also_fill_register_zero() {
+        // Regression (3.5): with "unnamedplus", a yank skipped `"0`.
+        let mut editor = clipboard_editor(ClipboardAccess::ReadWrite);
+        set_clipboard_option(&mut editor, "unnamedplus");
+        let effects = keys(&mut editor, "yl");
+        assert_eq!(selections_set(&effects), [ClipboardSelection::Clipboard]);
+        assert_eq!(register_text(&editor, '0').as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn unnamed_with_unnamedplus_yanks_to_both_and_deletes_to_plus() {
+        // Regression (3.5): "unnamed" was ignored when "unnamedplus" was also set. Vim's
+        // op_yank() copies a yank to both; adjust_clip_reg() sends a delete to `"+`.
+        let mut editor = clipboard_editor(ClipboardAccess::ReadWrite);
+        set_clipboard_option(&mut editor, "unnamed,unnamedplus");
+        let mut selections = selections_set(&keys(&mut editor, "yl"));
+        selections.sort_by_key(|s| *s == ClipboardSelection::Primary);
+        assert_eq!(
+            selections,
+            [ClipboardSelection::Clipboard, ClipboardSelection::Primary]
+        );
+        assert_eq!(
+            selections_set(&keys(&mut editor, "x")),
+            [ClipboardSelection::Clipboard]
         );
     }
 }

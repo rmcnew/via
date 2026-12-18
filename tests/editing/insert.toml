@@ -432,6 +432,142 @@ keys = "Rx<CR>y<Esc>"
 after = "x\n|ycd"
 
 [[case]]
+name = "big_r_backspace_over_an_autoindented_line_break_restores_the_text"
+help = "R"
+options = "ai bs=indent,eol,start"
+before = "  |abcd"
+keys = "Rx<CR>y<BS><BS><BS><BS><BS><Esc>"
+after = " | abcd"
+
+[[case]]
+name = "big_r_backspace_over_a_softtabstop_tab_restores_the_text"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefgh"
+keys = "Rz<Tab>x<BS><BS><Esc>"
+after = "|zbcdefgh"
+
+[[case]]
+name = "big_r_backspace_over_an_expanded_softtabstop_tab_restores_the_text"
+help = "'softtabstop'"
+options = "sts=4 et"
+before = "|abcdefgh"
+keys = "Rz<Tab>x<BS><BS><Esc>"
+after = "|zbcdefgh"
+
+[[case]]
+name = "big_r_tab_with_softtabstop_replaces_one_character"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefgh"
+keys = "Rz<Tab><Esc>"
+after = "z  | cdefgh"
+
+[[case]]
+name = "big_r_tabs_with_softtabstop_become_a_tab"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijkl"
+keys = "R<Tab><Tab><Esc>"
+after = "|\tcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_over_a_tab_from_softtabstop_leaves_spaces"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijkl"
+keys = "R<Tab><Tab><BS><Esc>"
+after = "   | abcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_twice_over_softtabstop_tabs_restores_the_text"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijkl"
+keys = "R<Tab><Tab><BS><BS><Esc>"
+after = "|abcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_over_spaces_kept_after_a_tab_restores_their_column"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijklmnop"
+keys = "R<Tab><Tab><Tab><BS><Esc>"
+after = "|\tcdefghijklmnop"
+
+[[case]]
+name = "big_r_backspace_over_softtabstop_tabs_past_the_end"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|ab"
+keys = "Rz<Tab><Tab>x<BS><BS><BS><Esc>"
+after = "|zb"
+
+[[case]]
+name = "big_r_backspace_after_typed_spaces_and_a_tab_goes_to_the_stop"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijkl"
+keys = "R  <Tab><BS><Esc>"
+after = "|abcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_after_a_typed_space_deletes_one"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcd"
+keys = "R  <BS><Esc>"
+after = "| bcd"
+
+[[case]]
+name = "big_r_expanded_tab_with_softtabstop_replaces_one_character"
+help = "'softtabstop'"
+options = "sts=4 et"
+before = "|abcdefgh"
+keys = "Rz<Tab><Esc>"
+after = "z  | cdefgh"
+
+[[case]]
+name = "big_r_backspace_over_expanded_tabs_restores_one_stop"
+help = "'softtabstop'"
+options = "sts=4 et"
+before = "|abcdefghijkl"
+keys = "R<Tab><Tab><BS><Esc>"
+after = "   | bcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_over_expanded_tabs_after_a_character"
+help = "'softtabstop'"
+options = "sts=4 et"
+before = "|abcdefghijkl"
+keys = "Rz<Tab><Tab><BS><Esc>"
+after = "z  | cdefghijkl"
+
+[[case]]
+name = "backspace_after_typed_spaces_deletes_one_with_softtabstop"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|x"
+keys = "i  <BS><Esc>"
+after = "| x"
+
+[[case]]
+name = "backspace_after_a_softtabstop_tab_and_typed_spaces_deletes_one"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|x"
+keys = "i<Tab>  <BS><Esc>"
+after = "    | x"
+
+[[case]]
+name = "backspace_after_a_space_and_a_softtabstop_tab_goes_to_the_stop"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|x"
+keys = "i <Tab><BS><Esc>"
+after = "|x"
+
+[[case]]
 name = "insert_key_toggles_replace_mode"
 help = "i_<Insert>"
 before = "|abcd"

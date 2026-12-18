@@ -8,7 +8,7 @@
 use bytes::Bytes;
 use encoding_rs::EncoderResult;
 
-use super::decode::UTF8_BOM;
+use super::decode::{UTF8_BOM, normalize};
 use crate::core::buffer::{Encoding, LineEnding, SaveFormat};
 use crate::core::text::Text;
 
@@ -36,7 +36,7 @@ pub fn check(text: &Text, format: &SaveFormat) -> Result<(), Unencodable> {
         ch,
         encoding: format.encoding,
     };
-    match format.encoding {
+    match normalize(format.encoding) {
         // Every character of a Rust string is a Unicode scalar value, which UTF-8 and UTF-16
         // represent.
         Encoding::Utf8 | Encoding::Utf16Le | Encoding::Utf16Be => Ok(()),
@@ -94,6 +94,10 @@ impl Encoder {
     /// Creates an encoder.
     #[must_use]
     pub fn new(format: SaveFormat) -> Self {
+        let format = SaveFormat {
+            encoding: normalize(format.encoding),
+            ..format
+        };
         let codec = match format.encoding {
             Encoding::Named(_) => super::decode::codec_for(format.encoding)
                 .map(|codec| codec.output_encoding().new_encoder()),

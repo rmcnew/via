@@ -19,7 +19,7 @@ pub mod store;
 
 pub use registry::{FinalSnapshots, RecoveryRegistry};
 pub use service::{
-    DEFAULT_COMPACT_BYTES, DEFAULT_COMPACT_RECORDS, DEFAULT_SYNC_MS, PersistConfig, PersistError,
-    PersistRequest, QUEUE, host_name, spawn,
+    DEFAULT_COMPACT_BYTES, DEFAULT_COMPACT_RECORDS, DEFAULT_MAX_READ, DEFAULT_SYNC_MS,
+    PersistConfig, PersistError, PersistRequest, QUEUE, host_name, spawn,
 };
 pub use skip::{DEFAULT_SKIP, SkipList};

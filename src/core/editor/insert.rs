@@ -48,6 +48,9 @@ pub(super) struct InsertSession {
     eol_before_command: Option<LineIdx>,
     /// The session is in Replace mode.
     replace: bool,
+    /// A space was typed, and no `<Tab>` since (Vim's `inserted_space`): `<BS>` then deletes
+    /// one space rather than back to the previous 'softtabstop' stop.
+    inserted_space: bool,
 }
 
 /// A key that waits for another.
@@ -133,6 +136,9 @@ impl Editor {
 
     /// `i a I A gI o O gi R` (`:help inserting`).
     pub(super) fn start_insert(&mut self, entry: InsertEntry, count: Option<NonZeroUsize>) {
+        if !self.check_read() {
+            return;
+        }
         let n = count.map_or(1, NonZeroUsize::get);
         let cursor = self.window.cursor();
         self.mode = Mode::Insert;
@@ -239,6 +245,7 @@ impl Editor {
             auto_indent: self.pending_auto_indent.take(),
             eol_before_command: None,
             replace,
+            inserted_space: false,
         });
         self.redraw = true;
     }
@@ -353,6 +360,11 @@ impl Editor {
         self.record_insert_key(key);
         match key.code() {
             Key::Char(c) if !ctrl && !key.modifiers().alt && !key.modifiers().super_key => {
+                if c == ' '
+                    && let Some(session) = self.insert.as_mut()
+                {
+                    session.inserted_space = true;
+                }
                 self.insert_char(c);
             }
             Key::Enter => self.insert_newline(),
@@ -437,8 +449,12 @@ impl Editor {
         if replace && let Some(line) = line {
             let len = line.len_bytes();
             let mut col = cursor.col.get();
-            for _ in Graphemes::new(ropey::RopeSlice::from(text)) {
-                if col < len {
+            for (_, grapheme) in Graphemes::new(ropey::RopeSlice::from(text)) {
+                if grapheme.contains('\n') {
+                    // A line break typed in Replace mode replaces nothing: the rest of the line
+                    // moves down (`:help Replace-mode`).
+                    replaced.push(None);
+                } else if col < len {
                     let next = next_grapheme_boundary(line, col).unwrap_or(len);
                     replaced.push(Some(line.byte_slice(col..next).to_string()));
                     col = next;
@@ -603,6 +619,8 @@ impl Editor {
             ByteIdx::new(at.get() + skip_after)
         };
         let indent_len = indent.len();
+        // Autoindent removed from the line left behind (its blanks are single bytes).
+        let removed_ai = at.get() - from.get();
         let edit = Edit::new(from..replace_end, format!("\n{indent}"));
         if self.apply_edits(vec![edit]).is_none() {
             return;
@@ -611,13 +629,24 @@ impl Editor {
         self.set_cursor(Position::new(line, ByteCol::new(indent_len)));
         if let Some(session) = self.insert.as_mut() {
             session.typed.push('\n');
+            // As in Vim's open_line(), the line break and every blank of the new indent
+            // replaced nothing, so `<BS>` in Replace mode deletes them; the entries of the
+            // indent removed from the line above go with it.
+            let kept = session.replaced.len().saturating_sub(removed_ai);
+            session.replaced.truncate(kept);
             session.replaced.push(None);
+            session
+                .replaced
+                .extend(std::iter::repeat_n(None, indent_len));
             session.auto_indent = (indent_len > 0).then_some(line);
         }
         self.set_change_marks_for_insert();
     }
 
     fn insert_tab(&mut self) {
+        if let Some(session) = self.insert.as_mut() {
+            session.inserted_space = false;
+        }
         let expandtab = self.flag_option(OptionId::ExpandTab);
         let sts = self.softtabstop();
         if !expandtab && sts == 0 {
@@ -632,6 +661,10 @@ impl Editor {
         let vcol = display_col_of(line, cursor.col, tabstop).get();
         let step = if sts > 0 { sts } else { tabstop };
         let target = (vcol / step + 1) * step;
+        if self.mode == Mode::Replace {
+            self.replace_tab(target - vcol, expandtab);
+            return;
+        }
         if expandtab {
             self.insert_text(&" ".repeat(target - vcol));
             return;
@@ -667,6 +700,228 @@ impl Editor {
                 session.typed.push('\t');
             }
         }
+    }
+
+    /// `<Tab>` in Replace mode with 'softtabstop' or 'expandtab' (Vim's ins_tab()): the first
+    /// of the `spaces` replaces a character and the others are inserted; without
+    /// 'expandtab', the blanks typed before the cursor then become tabs where they can.
+    fn replace_tab(&mut self, spaces: usize, expandtab: bool) {
+        let cursor = self.window.cursor();
+        let Some(text) = self.text() else {
+            return;
+        };
+        let Some(line) = text.line(cursor.line) else {
+            return;
+        };
+        let Ok(at) = text.position_to_byte(cursor) else {
+            return;
+        };
+        let len = line.len_bytes();
+        let col = cursor.col.get();
+        let (end, first) = if col < len {
+            let next = next_grapheme_boundary(line, col).unwrap_or(len);
+            (next, Some(line.byte_slice(col..next).to_string()))
+        } else {
+            (col, None)
+        };
+        let fill = " ".repeat(spaces);
+        let range = at..ByteIdx::new(at.get() + (end - col));
+        if self
+            .apply_edits(vec![Edit::new(range, fill.clone())])
+            .is_none()
+        {
+            return;
+        }
+        self.set_cursor(Position::new(cursor.line, ByteCol::new(col + spaces)));
+        if let Some(session) = self.insert.as_mut() {
+            session.typed.push_str(&fill);
+            session.replaced.push(first);
+            session
+                .replaced
+                .extend(std::iter::repeat_n(None, spaces.saturating_sub(1)));
+        }
+        if !expandtab {
+            self.replace_retab();
+        }
+        self.set_change_marks_for_insert();
+    }
+
+    /// Turns the blanks typed before the cursor in Replace mode into tabs where a tab reaches
+    /// no further than the cursor, then keeps the spaces still needed (Vim's ins_tab()).
+    /// Characters before the insert point stay. What the deleted blanks replaced goes to the
+    /// last tab, and the spaces kept keep what the last blanks replaced, so that `<BS>`
+    /// restores the text column by column.
+    fn replace_retab(&mut self) {
+        let tabstop = self.tabstop();
+        let cursor = self.window.cursor();
+        let Some(session) = self.insert.as_ref() else {
+            return;
+        };
+        let Some(line) = self.text().and_then(|t| t.line(cursor.line)) else {
+            return;
+        };
+        let line_text = line.to_string();
+        let col = cursor.col.get();
+        let blank = |i: usize| matches!(line_text.as_bytes().get(i), Some(b' ' | b'\t'));
+        let mut ws = col;
+        while ws > 0 && blank(ws - 1) {
+            ws -= 1;
+        }
+        if session.start.line == cursor.line {
+            ws = ws.max(session.start.col.get());
+        }
+        // Only typed characters have entries to move.
+        ws = ws.max(col.saturating_sub(session.replaced.len()));
+        let Some(run) = line_text.get(ws..col).filter(|r| !r.is_empty()) else {
+            return;
+        };
+        let want = display_col_of(line, cursor.col, tabstop).get();
+        let mut vcol = display_col_of(line, ByteCol::new(ws), tabstop).get();
+        let (mut tabs, mut changed) = (0, false);
+        for byte in run.bytes() {
+            let width = tabstop - vcol % tabstop;
+            if vcol + width > want {
+                break;
+            }
+            changed |= byte != b'\t';
+            tabs += 1;
+            vcol += width;
+        }
+        if !changed {
+            return;
+        }
+        let mut kept = 0;
+        while vcol < want && run.as_bytes().get(tabs + kept) == Some(&b' ') {
+            vcol += 1;
+            kept += 1;
+        }
+        let new_run = format!("{}{}", "\t".repeat(tabs), " ".repeat(kept));
+        let deleted = run.len() - tabs - kept;
+        let old_run = run.to_string();
+        let Some(text) = self.text() else {
+            return;
+        };
+        let Ok(base) = text.line_to_byte(cursor.line) else {
+            return;
+        };
+        let range = ByteIdx::new(base.get() + ws)..ByteIdx::new(base.get() + col);
+        if self
+            .apply_edits(vec![Edit::new(range, new_run.clone())])
+            .is_none()
+        {
+            return;
+        }
+        self.set_cursor(Position::new(cursor.line, ByteCol::new(ws + new_run.len())));
+        if let Some(session) = self.insert.as_mut() {
+            let split = session.replaced.len() - old_run.len();
+            let mut entries = session.replaced.split_off(split).into_iter();
+            let mut moved: Vec<Option<String>> = entries.by_ref().take(tabs - 1).collect();
+            moved.push(entries.by_ref().take(1 + deleted).fold(
+                None,
+                |all: Option<String>, entry| match (all, entry) {
+                    (Some(mut all), Some(entry)) => {
+                        all.push_str(&entry);
+                        Some(all)
+                    }
+                    (all, entry) => all.or(entry),
+                },
+            ));
+            moved.extend(entries);
+            session.replaced.extend(moved);
+            if let Some(kept_typed) = session.typed.strip_suffix(&old_run) {
+                let len = kept_typed.len();
+                session.typed.truncate(len);
+                session.typed.push_str(&new_run);
+            }
+        }
+    }
+
+    /// `<BS>` after a tab, or after a space not typed as one, with 'softtabstop' (Vim's
+    /// ins_bs()): deletes blanks back to the previous stop, then inserts spaces up to it. In
+    /// Replace mode the deleted characters are restored, and characters before the insert
+    /// point are passed over. Returns `false` if this does not apply.
+    fn softtab_backspace(&mut self) -> bool {
+        let sts = self.softtabstop();
+        let cursor = self.window.cursor();
+        let col = cursor.col.get();
+        let Some(session) = self.insert.as_ref() else {
+            return false;
+        };
+        if sts == 0 || col == 0 {
+            return false;
+        }
+        let tabstop = self.tabstop();
+        let Some(text) = self.text() else {
+            return false;
+        };
+        let Some(line) = text.line(cursor.line) else {
+            return false;
+        };
+        let line_text = line.to_string();
+        let bytes = line_text.as_bytes();
+        match bytes.get(col - 1) {
+            Some(b'\t') => {}
+            Some(b' ') if !session.inserted_space => {}
+            _ => return false,
+        }
+        let start_vcol = display_col_of(line, cursor.col, tabstop).get();
+        // The last column of the character before the cursor, rounded down to a stop.
+        let want = (start_vcol - 1) / sts * sts;
+        let mut from = col;
+        let mut vcol = start_vcol;
+        while vcol > want && from > 0 && matches!(bytes.get(from - 1), Some(b' ' | b'\t')) {
+            from -= 1;
+            vcol = display_col_of(line, ByteCol::new(from), tabstop).get();
+        }
+        let replace = self.mode == Mode::Replace;
+        let restore_from = if replace {
+            let mut first = from.max(col.saturating_sub(session.replaced.len()));
+            if session.start.line == cursor.line {
+                first = first.max(session.start.col.get().min(col));
+            }
+            first
+        } else {
+            from
+        };
+        let kept = line_text.get(from..restore_from).unwrap_or_default();
+        let deleted = line_text
+            .get(restore_from..col)
+            .unwrap_or_default()
+            .to_string();
+        let entries = if replace {
+            session
+                .replaced
+                .get(session.replaced.len() - (col - restore_from)..)
+                .unwrap_or_default()
+        } else {
+            &[]
+        };
+        let restored: String = entries.iter().flatten().map(String::as_str).collect();
+        let spaces = " ".repeat(want.saturating_sub(vcol));
+        let Ok(base) = text.line_to_byte(cursor.line) else {
+            return false;
+        };
+        let range = ByteIdx::new(base.get() + from)..ByteIdx::new(base.get() + col);
+        let new_text = format!("{spaces}{kept}{restored}");
+        if self.apply_edits(vec![Edit::new(range, new_text)]).is_none() {
+            return true;
+        }
+        self.set_cursor(Position::new(
+            cursor.line,
+            ByteCol::new(from + spaces.len()),
+        ));
+        self.pop_typed(&deleted);
+        if let Some(session) = self.insert.as_mut() {
+            if replace {
+                let keep = session.replaced.len() - (col - restore_from);
+                session.replaced.truncate(keep);
+                session
+                    .replaced
+                    .extend(std::iter::repeat_n(None, spaces.len()));
+            }
+            session.typed.push_str(&spaces);
+        }
+        true
     }
 
     fn softtabstop(&self) -> usize {
@@ -719,11 +974,10 @@ impl Editor {
                 .is_some()
             {
                 self.set_cursor(Position::new(prev, ByteCol::new(prev_len)));
-                self.pop_typed();
+                self.pop_typed("\n");
             }
             return;
         }
-        let tabstop = self.tabstop();
         let Some(text) = self.text() else {
             return;
         };
@@ -739,28 +993,27 @@ impl Editor {
             self.fail();
             return;
         }
-        let sts = self.softtabstop();
-        let mut from = prev_grapheme_boundary(line, cursor.col.get()).unwrap_or(0);
-        if sts > 0 && line_text.get(from..cursor.col.get()) == Some(" ") {
-            // Delete blanks back to the previous 'softtabstop' stop.
-            let vcol = display_col_of(line, cursor.col, tabstop).get();
-            let stop = (vcol - 1) / sts * sts;
-            let mut col = cursor.col.get();
-            while col > 0
-                && line_text.as_bytes().get(col - 1) == Some(&b' ')
-                && display_col_of(line, ByteCol::new(col - 1), tabstop).get() >= stop
-            {
-                col -= 1;
-            }
-            from = col;
+        if self.softtab_backspace() {
+            return;
         }
+        let Some(text) = self.text() else {
+            return;
+        };
+        let Some(line) = text.line(cursor.line) else {
+            return;
+        };
+        let from = prev_grapheme_boundary(line, cursor.col.get()).unwrap_or(0);
         let Ok(base) = text.line_to_byte(cursor.line) else {
             return;
         };
         let range = ByteIdx::new(base.get() + from)..ByteIdx::new(base.get() + cursor.col.get());
+        let deleted = line_text
+            .get(from..cursor.col.get())
+            .unwrap_or("")
+            .to_string();
         if self.apply_edits(vec![Edit::delete(range)]).is_some() {
             self.set_cursor(Position::new(cursor.line, ByteCol::new(from)));
-            self.pop_typed();
+            self.pop_typed(&deleted);
         }
     }
 
@@ -777,6 +1030,9 @@ impl Editor {
             } else {
                 self.fail();
             }
+            return;
+        }
+        if self.softtab_backspace() {
             return;
         }
         let restore = self
@@ -808,19 +1064,33 @@ impl Editor {
             return;
         };
         let range = ByteIdx::new(base.get() + from)..ByteIdx::new(base.get() + cursor.col.get());
+        let deleted = line.byte_slice(from..cursor.col.get()).to_string();
         let replacement = restore.unwrap_or_default();
         if self
             .apply_edits(vec![Edit::new(range, replacement)])
             .is_some()
         {
             self.set_cursor(Position::new(cursor.line, ByteCol::new(from)));
-            self.pop_typed();
+            self.pop_typed(&deleted);
         }
     }
 
-    fn pop_typed(&mut self) {
+    /// Takes `deleted`, the text just deleted before the cursor, off the end of the text
+    /// typed in this session: a character may take several bytes, and a grapheme several
+    /// characters.
+    fn pop_typed(&mut self, deleted: &str) {
         if let Some(session) = self.insert.as_mut() {
-            session.typed.pop();
+            match session.typed.strip_suffix(deleted) {
+                Some(kept) => {
+                    let len = kept.len();
+                    session.typed.truncate(len);
+                }
+                None => {
+                    for _ in deleted.chars() {
+                        session.typed.pop();
+                    }
+                }
+            }
         }
     }
 
@@ -940,17 +1210,19 @@ impl Editor {
         let Ok(base) = text.line_to_byte(cursor.line) else {
             return;
         };
+        let deleted = text
+            .line(cursor.line)
+            .map(|line| line.byte_slice(col..cursor.col.get()).to_string())
+            .unwrap_or_default();
         let range = ByteIdx::new(base.get() + col)..ByteIdx::new(base.get() + cursor.col.get());
-        let removed = cursor.col.get() - col;
         if self.apply_edits(vec![Edit::delete(range)]).is_some() {
             self.set_cursor(Position::new(cursor.line, ByteCol::new(col)));
-            if let Some(session) = self.insert.as_mut() {
-                for _ in 0..removed {
-                    session.typed.pop();
-                }
-                if session.start.line == cursor.line && session.start.col.get() > col {
-                    session.start.col = ByteCol::new(col);
-                }
+            self.pop_typed(&deleted);
+            if let Some(session) = self.insert.as_mut()
+                && session.start.line == cursor.line
+                && session.start.col.get() > col
+            {
+                session.start.col = ByteCol::new(col);
             }
         }
     }
@@ -1442,7 +1714,8 @@ impl Editor {
             buf.marks_mut().last_insert = Some(cursor);
         }
         if !session.typed.is_empty() || !self.repeating {
-            self.registers.set_last_inserted(session.typed.clone());
+            let sensitive = self.in_skip_listed_buffer();
+            self.registers.set_last_inserted(&session.typed, sensitive);
         }
         if let Some(record) = self.redo_pending.as_mut() {
             record.inserted = session.keys.clone();
@@ -1464,17 +1737,70 @@ impl Editor {
         self.after_command();
     }
 
+    /// Inserts the text typed `count - 1` more times, as one change: Vim types it again for
+    /// each repetition, which gives the same text.
     fn repeat_insert(&mut self, session: &InsertSession) {
+        let repeats = session.count.saturating_sub(1);
+        let typed = session.typed.as_str();
+        if repeats == 0 || typed.is_empty() {
+            return;
+        }
         let opens = matches!(
             session.entry,
             InsertEntry::OpenBelow | InsertEntry::OpenAbove
         );
-        for _ in 1..session.count {
-            // Each repetition opens a line below the last one.
-            if opens && !self.open_line(false) {
+        if !opens {
+            if self.check_repeated_size(typed.len(), repeats) {
+                self.insert_text(&typed.repeat(repeats));
+            }
+            return;
+        }
+        // Each repetition opens a line below the last one, indented like it with 'autoindent'
+        // (Vim's open_line()), and inserts the typed text after the indent.
+        if !self.check_repeated_size(typed.len() + 1, repeats) {
+            return;
+        }
+        let cursor = self.window.cursor();
+        let ai = self.flag_option(OptionId::AutoIndent);
+        let Some(text) = self.text() else {
+            return;
+        };
+        let line_len = text.line_len(cursor.line).unwrap_or(0);
+        let Ok(at) = text.position_to_byte(Position::new(cursor.line, ByteCol::new(line_len)))
+        else {
+            return;
+        };
+        let mut last_line = text
+            .line(cursor.line)
+            .map(|l| l.to_string())
+            .unwrap_or_default();
+        let tail = typed.rsplit('\n').next().unwrap_or(typed);
+        let mut inserted = String::new();
+        for _ in 0..repeats {
+            let indent = if ai {
+                let blanks = last_line.len() - last_line.trim_start_matches([' ', '\t']).len();
+                last_line.get(..blanks).unwrap_or("").to_string()
+            } else {
+                String::new()
+            };
+            inserted.push('\n');
+            inserted.push_str(&indent);
+            inserted.push_str(typed);
+            last_line = if typed.contains('\n') {
+                tail.to_string()
+            } else {
+                format!("{indent}{typed}")
+            };
+            // Typed blanks make each indent longer than the last.
+            if inserted.len() > super::MAX_REPEATED_BYTES {
+                self.text_too_long();
                 return;
             }
-            self.insert_text(&session.typed);
+        }
+        let lines = inserted.matches('\n').count();
+        if self.apply_edits(vec![Edit::insert(at, inserted)]).is_some() {
+            let line = LineIdx::new(cursor.line.get() + lines);
+            self.set_cursor(Position::new(line, ByteCol::new(last_line.len())));
         }
     }
 

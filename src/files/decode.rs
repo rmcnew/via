@@ -99,13 +99,61 @@ fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
+/// Names of ISO-8859-1, which Vim calls `latin1`. `encoding_rs` follows the WHATWG standard,
+/// in which these names mean windows-1252 instead.
+const LATIN1_NAMES: &[&str] = &[
+    "latin1",
+    "latin-1",
+    "l1",
+    "iso-8859-1",
+    "iso8859-1",
+    "iso_8859-1",
+    "iso_8859-1:1987",
+    "iso-ir-100",
+    "ibm819",
+    "cp819",
+    "csisolatin1",
+];
+
+/// Names that Vim gives big-endian UTF-16 and UCS-2. In the WHATWG standard, `utf-16`,
+/// `ucs-2`, and `unicode` mean little-endian UTF-16.
+const UTF16BE_NAMES: &[&str] = &[
+    "utf-16", "utf16", "utf-16be", "utf16be", "ucs-2", "ucs2", "ucs-2be", "ucs2be", "unicode",
+];
+
+/// Returns the encoding that `encoding` stands for: a [`Encoding::Named`] encoding that is
+/// one of the others, such as `utf-8`, `utf-16le`, or `latin1` (by Vim's names), becomes
+/// that one, so that it is read and written the same way.
+pub(crate) fn normalize(encoding: Encoding) -> Encoding {
+    let Encoding::Named(name) = encoding else {
+        return encoding;
+    };
+    let label = name.trim();
+    let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(label));
+    if named(LATIN1_NAMES) {
+        return Encoding::Latin1;
+    }
+    if named(UTF16BE_NAMES) {
+        return Encoding::Utf16Be;
+    }
+    match encoding_rs::Encoding::for_label(label.as_bytes()) {
+        Some(codec) if codec == encoding_rs::UTF_8 => Encoding::Utf8,
+        Some(codec) if codec == encoding_rs::UTF_16LE => Encoding::Utf16Le,
+        Some(codec) if codec == encoding_rs::UTF_16BE => Encoding::Utf16Be,
+        _ => encoding,
+    }
+}
+
 /// Returns the `encoding_rs` encoding for one of ours that it decodes. ISO-8859-1 is not one
-/// of them: `encoding_rs` follows the WHATWG standard, in which `latin1` means windows-1252.
+/// of them (see [`LATIN1_NAMES`]). A named encoding that `encoding_rs` cannot also encode,
+/// such as `replacement`, has none, so that a file is never read in one encoding and written
+/// in another.
 pub(crate) fn codec_for(encoding: Encoding) -> Option<&'static encoding_rs::Encoding> {
-    match encoding {
+    match normalize(encoding) {
         Encoding::Utf16Le => Some(encoding_rs::UTF_16LE),
         Encoding::Utf16Be => Some(encoding_rs::UTF_16BE),
-        Encoding::Named(name) => encoding_rs::Encoding::for_label(name.as_bytes()),
+        Encoding::Named(name) => encoding_rs::Encoding::for_label(name.as_bytes())
+            .filter(|codec| codec.output_encoding() == *codec),
         Encoding::Utf8 | Encoding::Latin1 => None,
     }
 }
@@ -172,7 +220,7 @@ impl Decoder {
             };
             (encoding, len)
         });
-        match (self.options.encoding, detected) {
+        match (self.options.encoding.map(normalize), detected) {
             // A byte-order mark that agrees with the requested encoding is removed.
             (Some(wanted), Some((found, len))) if wanted == found => {
                 self.bom = true;
@@ -418,6 +466,7 @@ impl Decoder {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::core::buffer::SaveFormat;
     use proptest::prelude::*;
 
     /// The rules of design §5.6 applied to a whole file at once.
@@ -669,6 +718,55 @@ pub(crate) mod tests {
             decode_with(b"x", &[], unknown).err(),
             Some(DecodeError::UnknownEncoding("no-such-encoding"))
         );
+    }
+
+    #[test]
+    fn named_encodings_that_are_ours_read_and_write_alike() {
+        // Regression: `utf-16le` by name was read as UTF-16 but written as UTF-8.
+        let named = |name: &'static str| DecodeOptions {
+            encoding: Some(Encoding::Named(name)),
+            ..DecodeOptions::default()
+        };
+        let decoded = decode_with(b"\xe9\0\n\0", &[1], named("UTF-16LE")).expect("decodes");
+        assert_eq!(decoded.text.contents(), "é");
+        assert_eq!(decoded.metadata.encoding, Encoding::Utf16Le);
+        let format = SaveFormat {
+            encoding: Encoding::Named("utf-16le"),
+            final_newline: true,
+            ..SaveFormat::default()
+        };
+        assert_eq!(
+            super::super::encode::encode_all(&decoded.text, format),
+            b"\xe9\0\n\0"
+        );
+        // Vim's `utf-16` is big-endian, where the WHATWG's is little-endian.
+        let decoded = decode_with(b"\0\xe9", &[], named("utf-16")).expect("decodes");
+        assert_eq!(decoded.text.contents(), "é");
+        assert_eq!(decoded.metadata.encoding, Encoding::Utf16Be);
+        // Vim's `latin1` is ISO-8859-1, where the WHATWG's is windows-1252.
+        let decoded = decode_with(b"\x80", &[], named("latin1")).expect("decodes");
+        assert_eq!(decoded.text.contents(), "\u{80}");
+        assert_eq!(decoded.metadata.encoding, Encoding::Latin1);
+        let decoded = decode_with(b"\xc3\xa9", &[], named("utf8")).expect("decodes");
+        assert_eq!(decoded.metadata.encoding, Encoding::Utf8);
+    }
+
+    #[test]
+    fn a_named_encoding_that_cannot_be_written_is_unknown() {
+        // `encoding_rs` reads these as one replacement character and writes UTF-8.
+        let options = DecodeOptions {
+            encoding: Some(Encoding::Named("iso-2022-kr")),
+            ..DecodeOptions::default()
+        };
+        assert_eq!(
+            decode_with(b"x", &[], options).err(),
+            Some(DecodeError::UnknownEncoding("iso-2022-kr"))
+        );
+        let format = SaveFormat {
+            encoding: Encoding::Named("replacement"),
+            ..SaveFormat::default()
+        };
+        assert!(super::super::encode::check(&Text::from("x"), &format).is_err());
     }
 
     /// Arbitrary file contents, with byte-order marks and NUL bytes now and then.

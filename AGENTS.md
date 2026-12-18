@@ -128,7 +128,7 @@ Consequences for agents:
 | [`Cargo.toml`](Cargo.toml) / [`Cargo.lock`](Cargo.lock) | Crate manifest and locked dependency graph (edition 2024). `Cargo.lock` is committed. |
 | [`clippy.toml`](clippy.toml) | Clippy configuration (allows `.unwrap()` / `.expect()` in tests while banning them in production code). |
 | [`src/`](src/) | The library ([`src/lib.rs`](src/lib.rs), one module per subsystem) and the thin binary ([`src/main.rs`](src/main.rs)). Rendering snapshots live in [`src/ui/snapshots/`](src/ui/snapshots/). |
-| [`tests/`](tests/) | Integration tests: layer rules, environment conformance, release-mode contracts, the binary's command-line output, editing cases checked against Vim ([`tests/editing/`](tests/editing/)), file-change scenarios, and end-to-end tests in a pseudo-terminal. |
+| [`tests/`](tests/) | Integration tests: layer rules, error-type coverage, environment conformance, release-mode contracts, the binary's command-line output, editing cases checked against Vim ([`tests/editing/`](tests/editing/)), file-change scenarios, and end-to-end tests in a pseudo-terminal. |
 | [`proptest-regressions/`](proptest-regressions/) | Inputs that once failed a property test; `proptest` runs them again before new cases. Committed. |
 | [`benches/`](benches/) | Benchmarks (`divan`): the performance baseline in [`benches/baseline.rs`](benches/baseline.rs). |
 | [`.devcontainer/`](.devcontainer/) | Development container: its definition (`devcontainer.json`), image (`Containerfile`), and configuration for Podman inside it (`containers.conf`). |
@@ -258,6 +258,9 @@ project-specific detail. It does not replace that document.
 - Define error types with [`thiserror`](https://docs.rs/thiserror) (version 2). Each module
   that can fail exposes its own error enum; the crate-level error type, `vied::Error` in
   [`src/error.rs`](src/error.rs), aggregates them with `#[from]` conversions.
+  [`tests/error_types.rs`](tests/error_types.rs) fails if a `thiserror` type outside
+  `src/testing/` is neither a variant of `vied::Error` nor listed there as carried inside
+  another error.
   - Give every variant an `#[error("...")]` message, and keep the underlying cause with
     `#[source]` or `#[from]` so that the error chain is preserved.
   - Make variants carry structured data (paths, line numbers, command names), not

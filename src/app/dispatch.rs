@@ -342,14 +342,15 @@ impl Dispatcher {
                 }
                 None
             }
-            Effect::ReadClipboard { selection } => {
-                let sent = self
-                    .clipboard
-                    .as_ref()
-                    .is_some_and(|c| c.try_send(ClipboardRequest::Get { selection }).is_ok());
+            Effect::ReadClipboard { selection, request } => {
+                let sent = self.clipboard.as_ref().is_some_and(|c| {
+                    c.try_send(ClipboardRequest::Get { selection, request })
+                        .is_ok()
+                });
                 if !sent {
                     feedback.push(Event::Service(ServiceMessage::ClipboardText {
                         selection,
+                        request,
                         text: None,
                     }));
                 }

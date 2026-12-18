@@ -109,9 +109,10 @@ impl Editor {
         }
     }
 
-    /// Returns `false`, with Vim's message, if the buffer may not be changed.
+    /// Returns `false`, with a message, if the buffer may not be changed: its file has not
+    /// been read yet.
     pub(super) fn check_modifiable(&mut self) -> bool {
-        true
+        self.check_read()
     }
 
     fn motion_region(
@@ -657,6 +658,11 @@ impl Editor {
     // ---------------------------------------------------------------------------------------
 
     fn op_shift(&mut self, region: &Region, left: bool, amount: usize) {
+        // `999999999>` in Visual mode would indent every line by billions of columns.
+        let lines = region.end.line.get() - region.start.line.get() + 1;
+        if !left && !self.check_repeated_size(self.shiftwidth().saturating_mul(amount), lines) {
+            return;
+        }
         if region.kind == MotionKind::Blockwise {
             self.shift_block(region, left, amount);
             return;
@@ -719,7 +725,7 @@ impl Editor {
             return;
         };
         let tabstop = self.tabstop();
-        let total = self.shiftwidth() * amount;
+        let total = self.shiftwidth().saturating_mul(amount);
         let expandtab = self.flag_option(OptionId::ExpandTab);
         let Some(text) = self.text() else {
             return;
@@ -749,7 +755,7 @@ impl Editor {
             let new_width = if left {
                 ws_width.saturating_sub(total)
             } else {
-                ws_width + total
+                ws_width.saturating_add(total)
             };
             if left && ws_width == 0 {
                 continue;
@@ -1061,13 +1067,13 @@ fn shifted_indent(current: usize, sw: usize, amount: usize, left: bool, round: b
         steps = if left {
             steps.saturating_sub(amount)
         } else {
-            steps + amount
+            steps.saturating_add(amount)
         };
-        steps * sw
+        steps.saturating_mul(sw)
     } else if left {
-        current.saturating_sub(sw * amount)
+        current.saturating_sub(sw.saturating_mul(amount))
     } else {
-        current + sw * amount
+        current.saturating_add(sw.saturating_mul(amount))
     }
 }
 

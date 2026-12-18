@@ -38,7 +38,8 @@ impl Editor {
                 let line = std::mem::take(&mut self.command_line);
                 self.mode = Mode::Normal;
                 if !line.trim().is_empty() {
-                    self.registers.set_last_command(line.clone());
+                    let sensitive = self.in_skip_listed_buffer();
+                    self.registers.set_last_command(&line, sensitive);
                 }
                 self.run_ex(&line);
                 self.return_to_insert();

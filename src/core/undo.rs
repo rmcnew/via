@@ -227,6 +227,13 @@ impl UndoTree {
         self.unrecorded || self.pending.is_some() || self.saved != Some(self.current)
     }
 
+    /// Returns `true` if the text has changes the tree did not record (`undolevels` was
+    /// negative), so that no state of the tree is the text.
+    #[must_use]
+    pub fn has_unrecorded(&self) -> bool {
+        self.unrecorded
+    }
+
     /// Returns `true` while a change group is being built.
     #[must_use]
     pub fn has_pending(&self) -> bool {
@@ -328,6 +335,22 @@ impl UndoTree {
         }
         self.saved = Some(self.current);
         self.unrecorded = false;
+    }
+
+    /// Records that the state `seq` was written to the file, although the text has changed
+    /// since, as when it was changed while it was being written. Changes the tree did not
+    /// record still count as unsaved. If `seq` is no longer in the tree, no state matches the
+    /// file.
+    pub fn mark_saved_at(&mut self, seq: UndoSeq) {
+        self.save_nr_last = self.save_nr_last.saturating_add(1);
+        let nr = self.save_nr_last;
+        match self.nodes.get_mut(&seq) {
+            Some(node) => {
+                node.save_nr = nr;
+                self.saved = Some(seq);
+            }
+            None => self.saved = None,
+        }
     }
 
     /// Plans undoing `count` changes along the current branch (`u`).
@@ -731,6 +754,41 @@ mod tests {
         let plan = f.tree.later(TimeStep::Writes(9));
         f.run(plan);
         assert_eq!(f.text.contents(), "abcd");
+    }
+
+    #[test]
+    fn a_state_written_before_later_changes_becomes_the_save_point() {
+        let mut f = Fixture::new("");
+        f.change(0, "a");
+        let written = f.tree.current();
+        f.change(1, "b"); // made while "a" was being written
+        f.tree.mark_saved_at(written);
+        assert!(f.tree.is_modified(), "the text differs from the file");
+        let plan = f.tree.undo(1);
+        f.run(plan);
+        assert_eq!(f.text.contents(), "a");
+        assert!(!f.tree.is_modified(), "the written state is the save point");
+        // It counts as a write for `:earlier {N}f`.
+        let plan = f.tree.later(TimeStep::Changes(1));
+        f.run(plan);
+        let plan = f.tree.earlier(TimeStep::Writes(1));
+        f.run(plan);
+        assert_eq!(f.text.contents(), "a");
+    }
+
+    #[test]
+    fn a_written_state_pruned_meanwhile_leaves_no_save_point() {
+        let mut f = Fixture::new("");
+        f.change(0, "a");
+        let gone = UndoSeq(99);
+        f.tree.mark_saved_at(gone);
+        assert!(f.tree.is_modified());
+        let plan = f.tree.undo(1);
+        f.run(plan);
+        assert!(
+            f.tree.is_modified(),
+            "the origin is no longer the file's text"
+        );
     }
 
     #[test]

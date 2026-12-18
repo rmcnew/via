@@ -757,9 +757,7 @@ impl Editor {
         count: usize,
         keep_register: bool,
     ) {
-        let name = self
-            .resolve_register(register)
-            .unwrap_or(RegisterName::Unnamed);
+        let name = self.put_register(register);
         let resume = super::repeat::Resume::Command(crate::core::edit::NormalCommand::Action {
             action: crate::core::edit::Action::VisualPut { keep_register },
             count: std::num::NonZeroUsize::new(count),
@@ -777,6 +775,11 @@ impl Editor {
             self.error(format!("E353: Nothing in register {}", name.to_char()));
             return;
         };
+        // Checked before the selection is deleted.
+        if !self.check_repeated_size(super::normal::put_size(&value), count) {
+            self.leave_visual_quietly();
+            return;
+        }
         self.leave_visual_quietly();
         let lines_before = self.text().map_or(0, Text::len_lines);
         let delete_register = if keep_register {

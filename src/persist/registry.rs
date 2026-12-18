@@ -229,7 +229,7 @@ mod tests {
     }
 
     fn on_disk(dir: &Path) -> Result<(u64, String), Box<dyn std::error::Error>> {
-        let (header, text) = read_snapshot(&store::read(&dir.join(store::SNAPSHOT))?)?;
+        let (header, text) = read_snapshot(&store::read(&dir.join(store::SNAPSHOT), u64::MAX)?)?;
         Ok((header.seq, text.contents()))
     }
 

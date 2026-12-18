@@ -2,6 +2,7 @@
 //! by others, and reports to the event loop.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::decode::DecodeOptions;
 use super::load::{LoadOptions, load_with};
-use super::watch::Watches;
+use super::watch::{self, Activity, Watches};
 use super::write::{WriteConfig, check_file, write_file};
 use crate::core::buffer::{BufferId, Fingerprint};
 use crate::core::event::{
@@ -20,6 +21,9 @@ use crate::core::event::{
 use crate::core::location::{EnvId, Location};
 use crate::env::{EnvHandle, EnvResolver};
 use crate::persist::SkipList;
+
+/// How many link targets of watched files wait for the service loop.
+const TARGET_QUEUE: usize = 16;
 
 /// How long the watcher waits for a burst of activity to end before reporting it.
 const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -101,6 +105,8 @@ pub async fn run(
     let config = Arc::new(config);
     let mut tasks = JoinSet::new();
     let (mut watches, mut activity) = Watches::new();
+    // The targets of watched files reached through links, found by tasks.
+    let (targets_tx, mut targets) = mpsc::channel::<(BufferId, PathBuf, PathBuf)>(TARGET_QUEUE);
     let mut touched: HashSet<BufferId> = HashSet::new();
     let mut report_at: Option<tokio::time::Instant> = None;
     loop {
@@ -118,7 +124,14 @@ pub async fn run(
                 match request {
                     FileRequest::Watch { buffer, location } => {
                         if location.env == EnvId::Local {
-                            watches.watch(buffer, location.path.to_local());
+                            let file = location.path.to_local();
+                            watches.watch(buffer, file.clone());
+                            let targets_tx = targets_tx.clone();
+                            tasks.spawn(async move {
+                                if let Some(target) = watch::link_target(&file).await {
+                                    let _ = targets_tx.send((buffer, file, target)).await;
+                                }
+                            });
                         }
                     }
                     FileRequest::Unwatch { buffer } => {
@@ -141,8 +154,14 @@ pub async fn run(
                     }
                 }
             }
+            Some((buffer, file, target)) = targets.recv() => {
+                watches.follow(buffer, &file, target);
+            }
             Some(event) = activity.recv() => {
-                let affected = watches.affected(&event);
+                let mut affected = watches.affected(&event);
+                if watches.take_lost() {
+                    affected.extend(watches.affected(&Activity::Lost));
+                }
                 if !affected.is_empty() {
                     touched.extend(affected);
                     report_at = Some(tokio::time::Instant::now() + DEBOUNCE);
@@ -150,8 +169,15 @@ pub async fn run(
             }
             () = quiet => {
                 report_at = None;
-                for buffer in touched.drain() {
-                    let _ = results.try_send(ServiceMessage::FileTouched { buffer });
+                // A report that does not fit waits for the next quiet moment rather than
+                // being lost; the editor checks the file when it gets it.
+                touched.retain(|&buffer| {
+                    results
+                        .try_send(ServiceMessage::FileTouched { buffer })
+                        .is_err()
+                });
+                if !touched.is_empty() {
+                    report_at = Some(tokio::time::Instant::now() + DEBOUNCE);
                 }
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
@@ -185,9 +211,12 @@ async fn serve(
                     request.skip_listed |= skip;
                     write_file(&env, &request, &config.write, cancel).await
                 }
-                None => Err(WriteFailure::Other {
-                    detail: format!("environment {} is not available", request.location.env),
-                }),
+                None => {
+                    unclassifiable(&request.location, request.buffer, results).await;
+                    Err(WriteFailure::Other {
+                        detail: format!("environment {} is not available", request.location.env),
+                    })
+                }
             };
             if let Err(failure) = &result {
                 tracing::info!(path = %request.location, ?failure, "could not write file");
@@ -223,6 +252,7 @@ async fn load_one(
     cancel: &CancellationToken,
 ) -> Option<ServiceMessage> {
     let Some(env) = envs.resolve(location.env) else {
+        unclassifiable(location, buffer, results).await;
         return Some(ServiceMessage::FileLoaded {
             buffer,
             result: Err(LoadFailure {
@@ -261,6 +291,24 @@ async fn load_one(
             })
         }
     }
+}
+
+/// Reports a file whose environment is not available as on the skip list: the editor journals
+/// a buffer's text only once its file is classified, and a file that cannot be checked may be
+/// one that should never reach persistent storage.
+async fn unclassifiable(
+    location: &Location,
+    buffer: BufferId,
+    results: &mpsc::Sender<ServiceMessage>,
+) {
+    // The loop always drains this channel, so waiting is safe.
+    let _ = results
+        .send(ServiceMessage::FileClassified {
+            buffer,
+            location: location.clone(),
+            skip_listed: true,
+        })
+        .await;
 }
 
 /// Checks a file against the skip list and reports it, before the result of reading or writing

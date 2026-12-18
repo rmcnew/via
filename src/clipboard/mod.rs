@@ -25,6 +25,8 @@ pub enum ClipboardRequest {
     Get {
         /// The selection.
         selection: ClipboardSelection,
+        /// The number of the read, returned with the answer.
+        request: u64,
     },
 }
 
@@ -184,7 +186,7 @@ pub fn serve(
 ) {
     while let Ok(request) = requests.recv() {
         let reply = match request {
-            ClipboardRequest::Get { selection } => {
+            ClipboardRequest::Get { selection, request } => {
                 let text = match backend.get(selection) {
                     Ok(text) => Some(ClipboardText::new(text)),
                     Err(error) => {
@@ -192,7 +194,11 @@ pub fn serve(
                         None
                     }
                 };
-                ServiceMessage::ClipboardText { selection, text }
+                ServiceMessage::ClipboardText {
+                    selection,
+                    request,
+                    text,
+                }
             }
             ClipboardRequest::Set { selection, text } => {
                 match backend.set(selection, text.as_str()) {
@@ -266,13 +272,16 @@ mod tests {
         sender
             .send(ClipboardRequest::Get {
                 selection: ClipboardSelection::Clipboard,
+                request: 7,
             })
             .expect("service runs");
         let reply = received.recv().await.expect("a reply");
+        // The answer carries the number of the read it answers.
         assert_eq!(
             reply,
             ServiceMessage::ClipboardText {
                 selection: ClipboardSelection::Clipboard,
+                request: 7,
                 text: Some(ClipboardText::new("copied")),
             }
         );

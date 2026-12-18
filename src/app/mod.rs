@@ -276,6 +276,7 @@ pub async fn run(args: Args) -> Result<ExitCode, crate::Error> {
             None => None,
         },
         sync_after: Duration::from_millis(config.journal_sync_ms),
+        max_read: config.max_file_size.saturating_mul(4),
         ..PersistConfig::default()
     };
     let services = Services {

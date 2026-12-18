@@ -86,6 +86,9 @@ pub struct PersistConfig {
     pub pid: u32,
     /// This host's name, stored in snapshots.
     pub host: String,
+    /// The largest snapshot or journal read, in bytes; larger recovery data is reported
+    /// rather than read.
+    pub max_read: u64,
 }
 
 /// The default `[files] journal_sync_ms` (Q14).
@@ -94,6 +97,9 @@ pub const DEFAULT_SYNC_MS: u64 = 1000;
 pub const DEFAULT_COMPACT_BYTES: u64 = 1024 * 1024;
 /// The default number of records that triggers compaction (Q14).
 pub const DEFAULT_COMPACT_RECORDS: u64 = 10_000;
+/// The default largest recovery file read: four times the default largest file vied reads,
+/// which leaves room for text that grew or was converted from a smaller encoding.
+pub const DEFAULT_MAX_READ: u64 = crate::files::DEFAULT_MAX_FILE_SIZE.saturating_mul(4);
 
 impl Default for PersistConfig {
     fn default() -> Self {
@@ -105,6 +111,7 @@ impl Default for PersistConfig {
             compact_records: DEFAULT_COMPACT_RECORDS,
             pid: std::process::id(),
             host: host_name(),
+            max_read: DEFAULT_MAX_READ,
         }
     }
 }
@@ -492,7 +499,7 @@ impl Writer {
         {
             return Some(*answer);
         }
-        let snapshot = match store::read(&dir.join(store::SNAPSHOT)) {
+        let snapshot = match store::read(&dir.join(store::SNAPSHOT), self.config.max_read) {
             Ok(bytes) => bytes,
             Err(error) => return Some(problem(format!("could not read it: {error}"))),
         };
@@ -503,7 +510,7 @@ impl Writer {
         if header.location().as_ref() != Some(location) {
             return Some(problem("it belongs to another file".to_string()));
         }
-        let journal = match store::read(&dir.join(store::JOURNAL)) {
+        let journal = match store::read(&dir.join(store::JOURNAL), self.config.max_read) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Some(problem(format!("could not read its journal: {error}"))),
@@ -759,6 +766,28 @@ mod tests {
     }
 
     #[test]
+    fn recovery_data_larger_than_the_limit_is_reported_rather_than_read() -> TestResult {
+        // Regression: recovery files were read whole, whatever their size.
+        let tmp = tempfile::tempdir()?;
+        let session = Session::start(config(tmp.path()));
+        let mut editing = Editing::new("a.txt", "");
+        session.send(editing.append(&"x".repeat(100)));
+        session.end(None);
+        let mut next = Session::start(PersistConfig {
+            max_read: 16,
+            ..config(tmp.path())
+        });
+        let found = next
+            .find(BufferId::default(), "a.txt", false, &mut Vec::new())
+            .expect("data is found");
+        assert!(found.text.is_none());
+        let problem = found.problem.unwrap_or_default();
+        assert!(problem.contains("larger than 16 bytes"), "{problem}");
+        next.end(Some(true));
+        Ok(())
+    }
+
+    #[test]
     fn journaled_edits_are_found_by_the_next_session() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let mut session = Session::start(config(tmp.path()));
@@ -821,9 +850,9 @@ mod tests {
         let _ = session.find(BufferId::default(), "a.txt", false, &mut Vec::new());
         let dir = data_dir(&tmp.path().join("state"), "a.txt");
         // Batch 1 wrote the first snapshot, batch 4 the record that reached the limit.
-        let header = read_header(&store::read(&dir.join(store::SNAPSHOT))?)?;
+        let header = read_header(&store::read(&dir.join(store::SNAPSHOT), u64::MAX)?)?;
         assert_eq!(header.seq, 4);
-        let journal = store::read(&dir.join(store::JOURNAL))?;
+        let journal = store::read(&dir.join(store::JOURNAL), u64::MAX)?;
         assert_eq!(journal.iter().filter(|&&b| b == b'\n').count(), 1);
         session.end(None);
         let mut next = Session::start(config(tmp.path()));
@@ -952,7 +981,7 @@ mod tests {
         );
         session.end(Some(true));
         drop(held);
-        let (header, text) = read_snapshot(&store::read(&dir.join(store::SNAPSHOT))?)?;
+        let (header, text) = read_snapshot(&store::read(&dir.join(store::SNAPSHOT), u64::MAX)?)?;
         assert_eq!((header.pid, text.contents()), (99, "theirs".to_string()));
         Ok(())
     }
@@ -986,6 +1015,7 @@ mod tests {
         let _ = session.find(buffer, "x", false, &mut Vec::new());
         let (header, text) = read_snapshot(&store::read(
             &data_dir(&state, "a.txt").join(store::SNAPSHOT),
+            u64::MAX,
         )?)?;
         assert_eq!((header.pid, text.contents()), (4242, "new!".to_string()));
         // The user deletes it.

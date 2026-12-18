@@ -352,6 +352,14 @@ fn run_vied(case: &Case) -> Result<ViedRun, String> {
         },
     };
     let mut world = World::default();
+    // The file service classifies a file before it answers with its text.
+    if let Some(location) = editor.buffer(buffer).and_then(|b| b.location().cloned()) {
+        let _ = editor.handle(Event::Service(ServiceMessage::FileClassified {
+            buffer,
+            location,
+            skip_listed: false,
+        }));
+    }
     let effects = editor.handle(Event::Service(ServiceMessage::FileLoaded {
         buffer,
         result: Ok(file),
@@ -417,12 +425,16 @@ impl World {
                         .insert(selection_key(selection), text.into_string());
                     continue;
                 }
-                Effect::ReadClipboard { selection } => {
+                Effect::ReadClipboard { selection, request } => {
                     let text = self
                         .clipboard
                         .get(&selection_key(selection))
                         .map(|t| ClipboardText::new(t.clone()));
-                    Event::Service(ServiceMessage::ClipboardText { selection, text })
+                    Event::Service(ServiceMessage::ClipboardText {
+                        selection,
+                        request,
+                        text,
+                    })
                 }
                 _ => continue,
             };

@@ -370,3 +370,56 @@ async fn a_file_reached_through_a_link_into_a_skip_listed_directory_is_classifie
     assert_eq!(journaled, [true]);
     Ok(())
 }
+
+/// An environment registry that has lost every environment, as when a remote one went away.
+#[derive(Debug)]
+struct NoEnvironments;
+
+impl vied::env::EnvResolver for NoEnvironments {
+    fn resolve(&self, _id: vied::core::location::EnvId) -> Option<EnvHandle> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_file_in_an_unavailable_environment_is_classified_as_skip_listed() -> TestResult {
+    // Regression (G26): the editor journals a buffer only once its file is classified; a file
+    // that cannot be checked counts as on the skip list, before the failure is reported.
+    let (requests, request_rx) = mpsc::channel(4);
+    let (result_tx, mut results) = mpsc::channel(4);
+    let cancel = CancellationToken::new();
+    let service = tokio::spawn(run_service(
+        request_rx,
+        result_tx,
+        Arc::new(NoEnvironments),
+        ServiceConfig::default(),
+        cancel.clone(),
+    ));
+    let editor = Editor::new(EditorConfig::default(), Arc::new(ManualClock::default()));
+    let buffer = editor.window().buffer();
+    let location = location(PATH)?;
+    requests
+        .send(FileRequest::Load {
+            buffer,
+            location: location.clone(),
+            binary: false,
+        })
+        .await?;
+    let first = tokio::time::timeout(ANSWER_TIMEOUT, results.recv()).await?;
+    assert_eq!(
+        first,
+        Some(ServiceMessage::FileClassified {
+            buffer,
+            location,
+            skip_listed: true,
+        })
+    );
+    let second = tokio::time::timeout(ANSWER_TIMEOUT, results.recv()).await?;
+    assert!(matches!(
+        second,
+        Some(ServiceMessage::FileLoaded { result: Err(_), .. })
+    ));
+    cancel.cancel();
+    service.await?;
+    Ok(())
+}

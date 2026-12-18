@@ -1085,6 +1085,9 @@ pub(crate) fn find_sentence(
     let mut w = Walker::new(text, cursor);
     let step = |w: &mut Walker<'_>| if forward { w.incl() } else { w.decl() };
     for remaining in (0..count).rev() {
+        // Each step depends only on the position, so a step that leaves it in place (at the
+        // end or start of the text) would do so for the rest of the count.
+        let before = w.pos;
         let mut noskip = false;
         let mut found = false;
         if w.gchar().is_none() {
@@ -1194,6 +1197,9 @@ pub(crate) fn find_sentence(
             if w.incl() == Step::Stop {
                 break;
             }
+        }
+        if w.pos == before {
+            break;
         }
     }
     Some(w.pos)

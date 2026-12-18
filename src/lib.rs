@@ -27,7 +27,7 @@
 //! | `notify` | Watching open local files for changes made by other programs |
 //! | `ratatui` | Terminal UI |
 //! | `ropey` | The rope that stores buffer text |
-//! | `rustix` | `access(2)`, to tell whether the user may write a file (Vim's `readonly`); `open(2)` without following links and the host name, for recovery data |
+//! | `rustix` | `access(2)`, to tell whether the user may write a file (Vim's `readonly`); `open(2)` without following links, for recovery data and in-place writes; `geteuid(2)` and the host name, for recovery data |
 //! | `serde`, `toml` | Configuration files |
 //! | `serde_json` | Recovery snapshots' headers and journal records (design §5.7) |
 //! | `slotmap` | Generational ids for buffers |

@@ -1,12 +1,16 @@
 //! Watching open local files for changes made by others (design §5.6).
 //!
 //! Each file's directory is watched rather than the file itself, because programs that save
-//! by renaming a new file over the old one replace the file a watch would follow. Events
-//! arrive on `notify`'s thread and are forwarded without blocking; the service debounces
-//! them and reports each buffer at most once per burst.
+//! by renaming a new file over the old one replace the file a watch would follow. A file
+//! reached through a symbolic link is also watched at its target, where the changes happen.
+//! Events arrive on `notify`'s thread and are forwarded without blocking; the service
+//! debounces them and reports each buffer at most once per burst. When the queue is full,
+//! events are dropped and a flag records the loss, so that every file is checked.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use tokio::sync::mpsc;
@@ -17,7 +21,7 @@ use crate::core::buffer::BufferId;
 const EVENT_QUEUE: usize = 256;
 
 /// What the watcher thread forwards.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Activity {
     /// Something happened to these paths.
     Paths(Vec<PathBuf>),
@@ -25,12 +29,24 @@ pub enum Activity {
     Lost,
 }
 
+/// Hands `activity` to the service without blocking. If the queue is full, the loss is
+/// recorded in `lost` first, then reported with [`Activity::Lost`] if there is room by then;
+/// otherwise the service, which still has events to take, finds the flag after taking one.
+pub(crate) fn forward(events: &mpsc::Sender<Activity>, lost: &AtomicBool, activity: Activity) {
+    if events.try_send(activity).is_err() {
+        lost.store(true, Ordering::SeqCst);
+        let _ = events.try_send(Activity::Lost);
+    }
+}
+
 /// The watched files of the open buffers.
 #[derive(Debug)]
 pub struct Watches {
     watcher: Option<RecommendedWatcher>,
     events: mpsc::Sender<Activity>,
-    files: HashMap<BufferId, PathBuf>,
+    lost: Arc<AtomicBool>,
+    /// Each buffer's file as given, then its target if it is reached through a link.
+    files: HashMap<BufferId, Vec<PathBuf>>,
     dirs: HashMap<PathBuf, usize>,
 }
 
@@ -38,11 +54,16 @@ impl Watches {
     /// Creates an empty set, and the receiver of its activity.
     #[must_use]
     pub fn new() -> (Self, mpsc::Receiver<Activity>) {
-        let (events, rx) = mpsc::channel(EVENT_QUEUE);
+        Self::with_queue(EVENT_QUEUE)
+    }
+
+    fn with_queue(queue: usize) -> (Self, mpsc::Receiver<Activity>) {
+        let (events, rx) = mpsc::channel(queue);
         (
             Self {
                 watcher: None,
                 events,
+                lost: Arc::new(AtomicBool::new(false)),
                 files: HashMap::new(),
                 dirs: HashMap::new(),
             },
@@ -53,15 +74,14 @@ impl Watches {
     fn watcher(&mut self) -> Option<&mut RecommendedWatcher> {
         if self.watcher.is_none() {
             let events = self.events.clone();
+            let lost = Arc::clone(&self.lost);
             let created =
                 notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                     let activity = match event {
                         Ok(event) => Activity::Paths(event.paths),
                         Err(_) => Activity::Lost,
                     };
-                    if events.try_send(activity).is_err() {
-                        let _ = events.try_send(Activity::Lost);
-                    }
+                    forward(&events, &lost, activity);
                 });
             match created {
                 Ok(watcher) => self.watcher = Some(watcher),
@@ -71,31 +91,26 @@ impl Watches {
         self.watcher.as_mut()
     }
 
-    /// Watches a buffer's file.
-    pub fn watch(&mut self, buffer: BufferId, file: PathBuf) {
-        self.unwatch(buffer);
+    /// Adds a watch of `file`'s directory, returning `false` if it could not be watched.
+    fn watch_dir_of(&mut self, file: &Path) -> bool {
         let Some(dir) = file.parent().map(Path::to_path_buf) else {
-            return;
+            return false;
         };
         let count = self.dirs.get(&dir).copied().unwrap_or(0);
         if count == 0 {
             let Some(watcher) = self.watcher() else {
-                return;
+                return false;
             };
             if let Err(error) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
                 tracing::debug!(dir = %dir.display(), %error, "could not watch a directory");
-                return;
+                return false;
             }
         }
         self.dirs.insert(dir, count + 1);
-        self.files.insert(buffer, file);
+        true
     }
 
-    /// Stops watching a buffer's file.
-    pub fn unwatch(&mut self, buffer: BufferId) {
-        let Some(file) = self.files.remove(&buffer) else {
-            return;
-        };
+    fn unwatch_dir_of(&mut self, file: &Path) {
         let Some(dir) = file.parent().map(Path::to_path_buf) else {
             return;
         };
@@ -113,19 +128,73 @@ impl Watches {
         }
     }
 
+    /// Watches a buffer's file.
+    pub fn watch(&mut self, buffer: BufferId, file: PathBuf) {
+        self.unwatch(buffer);
+        if self.watch_dir_of(&file) {
+            self.files.insert(buffer, vec![file]);
+        }
+    }
+
+    /// Also watches `target`, the file that the buffer's file `file` leads to through links,
+    /// if the buffer still watches `file`.
+    pub fn follow(&mut self, buffer: BufferId, file: &Path, target: PathBuf) {
+        let still = self.files.get(&buffer).is_some_and(|paths| {
+            paths.first().is_some_and(|p| p == file) && !paths.contains(&target)
+        });
+        if still
+            && self.watch_dir_of(&target)
+            && let Some(paths) = self.files.get_mut(&buffer)
+        {
+            paths.push(target);
+        }
+    }
+
+    /// Stops watching a buffer's file.
+    pub fn unwatch(&mut self, buffer: BufferId) {
+        let Some(paths) = self.files.remove(&buffer) else {
+            return;
+        };
+        for path in &paths {
+            self.unwatch_dir_of(path);
+        }
+    }
+
+    /// Returns `true`, once, if events were dropped since the last call: every watched file
+    /// may have changed.
+    pub fn take_lost(&self) -> bool {
+        self.lost.swap(false, Ordering::SeqCst)
+    }
+
     /// Returns the buffers whose files `activity` concerns.
     #[must_use]
     pub fn affected(&self, activity: &Activity) -> HashSet<BufferId> {
         match activity {
             Activity::Lost => self.files.keys().copied().collect(),
-            Activity::Paths(paths) => self
+            Activity::Paths(changed) => self
                 .files
                 .iter()
-                .filter(|(_, file)| paths.iter().any(|p| p == *file))
+                .filter(|(_, paths)| changed.iter().any(|c| paths.contains(c)))
                 .map(|(buffer, _)| *buffer)
                 .collect(),
         }
     }
+}
+
+/// Returns the file that `file` leads to through symbolic links, if that is another path. A
+/// file that does not exist yet is found through its directory.
+pub async fn link_target(file: &Path) -> Option<PathBuf> {
+    let target = match tokio::fs::canonicalize(file).await {
+        Ok(target) => target,
+        Err(_) => {
+            let name = file.file_name()?;
+            tokio::fs::canonicalize(file.parent()?)
+                .await
+                .ok()?
+                .join(name)
+        }
+    };
+    (target != file).then_some(target)
 }
 
 #[cfg(test)]
@@ -159,6 +228,86 @@ mod tests {
         assert!(watches.affected(&unrelated).is_empty());
         watches.unwatch(buffer);
         assert!(watches.affected(&Activity::Lost).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn events_dropped_by_a_full_queue_are_reported_as_lost() {
+        // Regression: when the queue was full, the `Lost` sent after a dropped event was
+        // dropped too, and the change was never noticed.
+        let (mut watches, mut rx) = Watches::with_queue(1);
+        let buffer = BufferId::default();
+        watches.files.insert(buffer, vec![PathBuf::from("/a/file")]);
+        let events = watches.events.clone();
+        forward(
+            &events,
+            &watches.lost,
+            Activity::Paths(vec![PathBuf::from("/x")]),
+        );
+        forward(
+            &events,
+            &watches.lost,
+            Activity::Paths(vec![PathBuf::from("/a/file")]),
+        );
+        let first = rx.try_recv().expect("the first event is queued");
+        assert!(watches.affected(&first).is_empty());
+        assert!(rx.try_recv().is_err(), "the second was dropped");
+        assert!(watches.take_lost(), "the loss is recorded");
+        assert!(!watches.take_lost(), "and taken once");
+        // With room in the queue, the loss is also sent.
+        forward(
+            &events,
+            &watches.lost,
+            Activity::Paths(vec![PathBuf::from("/y")]),
+        );
+        forward(
+            &events,
+            &watches.lost,
+            Activity::Paths(vec![PathBuf::from("/z")]),
+        );
+        assert!(rx.try_recv().is_ok());
+        assert!(watches.take_lost());
+        watches.files.clear();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_reached_through_a_link_is_watched_at_its_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Regression: only the link's directory was watched, so changes to the target in
+        // another directory went unnoticed.
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::create_dir(root.join("real"))?;
+        std::fs::create_dir(root.join("links"))?;
+        let target = root.join("real/notes.txt");
+        std::fs::write(&target, "one")?;
+        let link = root.join("links/notes.txt");
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert_eq!(link_target(&link).await, Some(target.clone()));
+        assert_eq!(link_target(&target).await, None, "not a link");
+        let (mut watches, mut rx) = Watches::new();
+        let buffer = BufferId::default();
+        watches.watch(buffer, link.clone());
+        watches.follow(buffer, &link, target.clone());
+        std::fs::write(&target, "two")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let activity = tokio::time::timeout_at(deadline, rx.recv())
+                .await?
+                .ok_or("the watcher stopped")?;
+            if watches.affected(&activity).contains(&buffer) {
+                break;
+            }
+        }
+        // A target found after the buffer stopped watching the file is not followed.
+        watches.unwatch(buffer);
+        watches.follow(buffer, &link, target);
+        assert!(watches.affected(&Activity::Lost).is_empty());
+        assert!(
+            watches.dirs.is_empty(),
+            "every directory watch was released"
+        );
         Ok(())
     }
 }

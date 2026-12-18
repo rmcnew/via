@@ -207,6 +207,8 @@ pub struct Buffer {
     last_visual: Option<LastVisual>,
     /// The file is on the persistence skip list (G26).
     skip_listed: bool,
+    /// The file service has said whether the buffer's current file is on the skip list.
+    classified: bool,
     /// The file as last seen by a check, which can differ from the file as read once the
     /// user has been told about a change (`:help timestamp`).
     seen: Option<Fingerprint>,
@@ -241,6 +243,7 @@ impl Buffer {
             marks: BufferMarks::default(),
             last_visual: None,
             skip_listed: false,
+            classified: false,
             seen: None,
             readonly_warned: false,
             journal: Vec::new(),
@@ -357,9 +360,24 @@ impl Buffer {
         self.skip_listed
     }
 
+    /// Returns `true` once the file service has said whether the buffer's current file is on
+    /// the persistence skip list. Until then the buffer's text is not journaled.
+    #[must_use]
+    pub fn is_classified(&self) -> bool {
+        self.classified
+    }
+
+    /// Returns `true` if the file is on the persistence skip list, or may be because it has
+    /// not been classified yet.
+    #[must_use]
+    pub fn may_be_skip_listed(&self) -> bool {
+        self.skip_listed || (self.location.is_some() && !self.classified)
+    }
+
     /// Records whether the file is on the persistence skip list.
     pub(crate) fn set_skip_listed(&mut self, skip_listed: bool) {
         self.skip_listed = skip_listed;
+        self.classified = true;
     }
 
     /// Returns the buffer's id.
@@ -455,8 +473,12 @@ impl Buffer {
         self.seen = file.fingerprint;
     }
 
-    /// Gives the buffer a file, as `:w {file}` does for a buffer without one.
+    /// Gives the buffer a file, as `:w {file}` does for a buffer without one. The new file is
+    /// not classified yet; whether the old one was on the skip list still counts until it is.
     pub(crate) fn set_location(&mut self, location: Location) {
+        if self.location.as_ref() != Some(&location) {
+            self.classified = false;
+        }
         self.location = Some(location);
         self.kind = BufferKind::File;
     }

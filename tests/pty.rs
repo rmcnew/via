@@ -452,9 +452,9 @@ fn recovery_dirs(home: &Path) -> Vec<std::path::PathBuf> {
 fn recovered_text(home: &Path) -> Option<(String, String)> {
     use vied::persist::{format, store};
     let dir = recovery_dirs(home).into_iter().next()?;
-    let snapshot = store::read(&dir.join(store::SNAPSHOT)).ok()?;
+    let snapshot = store::read(&dir.join(store::SNAPSHOT), u64::MAX).ok()?;
     let (header, text) = format::read_snapshot(&snapshot).ok()?;
-    let journal = store::read(&dir.join(store::JOURNAL)).unwrap_or_default();
+    let journal = store::read(&dir.join(store::JOURNAL), u64::MAX).unwrap_or_default();
     let replayed = format::replay(text.clone(), header.seq, &journal);
     Some((replayed.text.contents(), text.contents()))
 }

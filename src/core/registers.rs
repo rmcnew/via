@@ -331,8 +331,8 @@ pub struct Registers {
     small_delete: Option<RegisterValue>,
     clipboard: Option<RegisterValue>,
     selection: Option<RegisterValue>,
-    last_inserted: Option<String>,
-    last_command: Option<String>,
+    last_inserted: Option<RegisterValue>,
+    last_command: Option<RegisterValue>,
     last_search: Option<String>,
     current_file: Option<String>,
     alternate_file: Option<String>,
@@ -351,10 +351,8 @@ impl Registers {
             RegisterName::SmallDelete => self.small_delete.clone(),
             RegisterName::Clipboard => self.clipboard.clone(),
             RegisterName::Selection => self.selection.clone(),
-            RegisterName::LastInserted => {
-                self.last_inserted.as_deref().map(RegisterValue::charwise)
-            }
-            RegisterName::LastCommand => self.last_command.as_deref().map(RegisterValue::charwise),
+            RegisterName::LastInserted => self.last_inserted.clone(),
+            RegisterName::LastCommand => self.last_command.clone(),
             RegisterName::LastSearch => self.last_search.as_deref().map(RegisterValue::charwise),
             RegisterName::CurrentFile => self.current_file.as_deref().map(RegisterValue::charwise),
             RegisterName::AlternateFile => {
@@ -362,6 +360,29 @@ impl Registers {
             }
             RegisterName::BlackHole => None,
         }
+    }
+
+    /// Returns `true` if a register holds text from a buffer on the persistence skip list
+    /// (G26). The unnamed register answers for the register it refers to.
+    #[must_use]
+    pub fn is_sensitive(&self, name: RegisterName) -> bool {
+        let slot = match name {
+            RegisterName::Unnamed => return self.is_sensitive(self.unnamed_target()),
+            RegisterName::Numbered(n) => self.numbered.get(usize::from(n)).and_then(Option::as_ref),
+            RegisterName::Named { letter, .. } => letter_index(letter)
+                .and_then(|i| self.named.get(i))
+                .and_then(Option::as_ref),
+            RegisterName::SmallDelete => self.small_delete.as_ref(),
+            RegisterName::Clipboard => self.clipboard.as_ref(),
+            RegisterName::Selection => self.selection.as_ref(),
+            RegisterName::LastInserted => self.last_inserted.as_ref(),
+            RegisterName::LastCommand => self.last_command.as_ref(),
+            RegisterName::LastSearch
+            | RegisterName::CurrentFile
+            | RegisterName::AlternateFile
+            | RegisterName::BlackHole => None,
+        };
+        slot.is_some_and(RegisterValue::is_sensitive)
     }
 
     /// Returns the register the unnamed register refers to.
@@ -485,10 +506,11 @@ impl Registers {
     }
 
     /// Records keys typed while recording a macro into `name` (`:help q`); uppercase names
-    /// append. The unnamed register is not changed, as in Vim.
-    pub fn set_recording(&mut self, name: RegisterName, text: &str) {
+    /// append. The unnamed register is not changed, as in Vim. `sensitive` marks keys typed
+    /// in a buffer on the persistence skip list (G26).
+    pub fn set_recording(&mut self, name: RegisterName, text: &str, sensitive: bool) {
         let previous = self.previous;
-        let value = RegisterValue::charwise(text);
+        let value = RegisterValue::charwise(text).with_sensitive(sensitive);
         match name {
             RegisterName::Unnamed => {
                 self.numbered[0] = Some(value);
@@ -509,14 +531,16 @@ impl Registers {
         }
     }
 
-    /// Sets the last inserted text (`".`).
-    pub fn set_last_inserted(&mut self, text: String) {
-        self.last_inserted = Some(text);
+    /// Sets the last inserted text (`".`). `sensitive` marks text typed in a buffer on the
+    /// persistence skip list (G26).
+    pub fn set_last_inserted(&mut self, text: &str, sensitive: bool) {
+        self.last_inserted = Some(RegisterValue::charwise(text).with_sensitive(sensitive));
     }
 
-    /// Sets the last command line (`":`).
-    pub fn set_last_command(&mut self, text: String) {
-        self.last_command = Some(text);
+    /// Sets the last command line (`":`). `sensitive` marks a command entered in a buffer on
+    /// the persistence skip list (G26).
+    pub fn set_last_command(&mut self, text: &str, sensitive: bool) {
+        self.last_command = Some(RegisterValue::charwise(text).with_sensitive(sensitive));
     }
 
     /// Sets the last search pattern (`"/`).
@@ -650,7 +674,7 @@ mod tests {
     fn recording_leaves_the_unnamed_register() {
         let mut r = Registers::default();
         r.write(None, RegisterValue::charwise("y"), WriteReason::Yank);
-        r.set_recording(RegisterName::from_char('q').expect("q"), "dd");
+        r.set_recording(RegisterName::from_char('q').expect("q"), "dd", false);
         assert_eq!(text(&r, 'q').as_deref(), Some("dd"));
         assert_eq!(text(&r, '"').as_deref(), Some("y"));
     }
