@@ -180,7 +180,7 @@ document; they stand unless changed during review. Items still needing a decisio
 | D20 | Grammars | Compiled into the binary, selected by Cargo features | Proposed |
 | D21 | Fuzzy matching | `nucleo` | Proposed |
 | D22 | Diff algorithm | `imara-diff` (histogram) | Proposed |
-| D23 | Clipboard | `arboard`, with OSC 52 for remote terminal sessions | Proposed |
+| D23 | Clipboard | `arboard`, with OSC 52 for remote terminal sessions | Decided |
 | D24 | Where agents run | In the same environment as the project | Proposed |
 | D25 | Agent edits | Applied to the buffer and saved to disk once permitted; rejecting a turn restores buffer and disk from the pre-turn snapshot | Decided |
 | D26 | Crash recovery | Per-buffer snapshot plus append-only edit journal, outside the edited file's directory | Decided |
@@ -194,8 +194,8 @@ document; they stand unless changed during review. Items still needing a decisio
 | D34 | Contracts in release builds | `contracts` is declared with `override_debug`: contracts panic in debug and test builds and are compiled out of every release build, however it is built; boundaries that could crash or corrupt data check in their bodies and fail safely | Decided (`AGENTS.md` §7.1) |
 | D35 | Effect dispatch | The event loop never awaits a service: `watch` channels for latest-wins work, `try_send` with overflow policies for ordered streams | Proposed |
 | D36 | Search execution | Searches that are part of a command run synchronously in the core; previews and counts run in background workers | Proposed |
-| D37 | Stable hashing | BLAKE3 (`blake3` crate) for content fingerprints and persistent file names | Proposed |
-| D38 | Sensitive paths | A skip list (temporary and shared-memory directories) for undo files and history; recovery data for those paths stays in the runtime directory | Proposed |
+| D37 | Stable hashing | BLAKE3 (`blake3` crate) for content fingerprints and persistent file names | Decided |
+| D38 | Sensitive paths | A skip list (temporary and shared-memory directories) for undo files and history; recovery data for those paths stays in the runtime directory | Decided |
 | D39 | Container engine | Podman by default; Docker configurable | Decided |
 | D40 | Terminal multiplexers | Zellij is the primary multiplexer; tmux is also supported (OSC 52 clipboard output, [§6.5](#65-registers-and-clipboard)) | Decided |
 | D41 | Matches spanning lines | A match that starts in a substitution's range may extend at most a bounded look-ahead (default 64 MiB) past it; the search cache is kept current in place and has a total memory limit | Decided |
@@ -721,7 +721,9 @@ File I/O runs in the `files` service through the buffer's environment
    direct byte-to-character conversion.
 4. `:e ++enc={name}` reads with any encoding supported by `encoding_rs`.
 
-**Line endings** (D32) follow Vim's model. The rope's only line break is `\n`. With
+**Line endings** (D32) follow Vim's model. The rope's only line break is `\n`: `ropey` is
+built without its default `cr_lines` and `unicode_lines` features, so CR, VT, FF, NEL, U+2028,
+and U+2029 are ordinary characters. With
 `fileformats=unix,dos`, a file in which every line ends with CRLF gets `fileformat=dos`: its
 CRs are removed when reading and restored when writing. Otherwise the buffer uses `unix`, and
 any `\r` characters are ordinary text (shown as `^M`) that patterns match with `\r`. Because
@@ -739,7 +741,22 @@ listed in `AGENTS.md` §2.3 builds on this option in a 1.x release.
 **Large files** are read in the background as a stream of chunks
 ([§10.1](#101-the-environment-abstraction)) into a `RopeBuilder`, with a progress indicator in
 the window. UTF-8 validation runs incrementally across chunks; if invalid UTF-8 appears after
-the start, reading restarts with the ISO-8859-1 fallback.
+the start, reading restarts with the ISO-8859-1 fallback. A file larger than
+`[files] max_file_size_mib` (default 1024 MiB) is refused before it is read, and a file that
+grows past the limit while being read is refused as soon as it does, so that no file can
+exhaust memory.
+
+**Which files are read.** Only regular files are read: a directory, FIFO, socket, or device
+is refused before it is opened (opening a FIFO would wait for a writer), and checked again on
+the open file. As in Vim, of the files named on the command line only the one a window shows
+is read at startup; the others are read when they are first shown. A request the file
+service's queue cannot take fails at once with a "busy" error for that buffer, which stays
+unread rather than waiting for a read that will not happen.
+
+**Read-only files** follow Vim's rule for `readonly`: a file is read-only if it has no write
+permission bits (which also covers root, whom the system lets write any file), or if
+`access(2)` denies the user write access, for example because of ownership, an ACL, or a
+read-only file system.
 
 **Saving** (`AGENTS.md` §11, "Write files safely"):
 
@@ -765,40 +782,68 @@ and a BLAKE3 content hash for files under a size limit) with the file on disk:
 
 ### 5.7 Crash recovery
 
-`vied` keeps recovery data for every modified buffer (D26): a snapshot plus an append-only
-journal of the edits made since the snapshot.
+`vied` keeps recovery data for every modified buffer that has a file name (D26): a snapshot plus
+an append-only journal of the edits made since the snapshot. The data is written from the
+buffer's first change, not when the file is opened.
 
-- **Where:** `$XDG_STATE_HOME/vied/recovery/<id>/`, with mode 0700 for directories and 0600 for
-  files, also for remote buffers (which are recovered locally). Vim puts swap files next to the
-  edited file; vied keeps repositories and remote hosts clean instead. Paths on the persistence
-  skip list ([§18](#18-persistent-state)) keep their recovery data in
+- **Where:** `$XDG_STATE_HOME/vied/recovery/<id>/`, where `<id>` is the BLAKE3 hash of the
+  location (D37), with mode 0700 for directories and 0600 for files, also for remote buffers
+  (which are recovered locally). Files are opened without following symbolic links. Vim puts
+  swap files next to the edited file; vied keeps repositories and remote hosts clean instead.
+  Paths on the persistence skip list ([§18](#18-persistent-state)) keep their recovery data in
   `$XDG_RUNTIME_DIR/vied/recovery/` instead, which is private to the user and cleared on
-  reboot, so secrets edited in `/tmp` or `/dev/shm` never reach persistent storage. Where no
-  runtime directory exists (macOS), recovery is off for those paths.
-- **Snapshot:** the buffer's location, the fingerprint of the file as read, the full text at
-  the start of the journal, and the owning process ID and host name.
-- **Journal:** after each committed batch of transactions, the core emits one journal record
-  per transaction (sequence number, edits, checksum) to the journal writer. The writer appends
-  records with `write(2)` immediately and calls `fsync` after one second of idle time
-  (`files.journal_sync_ms`, default 1000). A killed process therefore loses at most the
-  records not yet handed to the writer (milliseconds); power loss loses at most the time since
-  the last `fsync`.
-- **Compaction:** when a journal grows past a size limit, or after an overflow
-  ([§4.7](#47-dispatch-and-backpressure)), the writer writes a new snapshot from a rope clone
-  (atomically) and starts a new journal.
+  reboot, so secrets edited in `/tmp` or `/dev/shm` never reach persistent storage. The file
+  service checks each file it reads or writes against the skip list (as given and in canonical
+  form) and tells the core before the result, so the core knows before any of the file's text
+  is journaled. Where no runtime directory exists (macOS), recovery is off for those paths, and
+  a message says so once.
+- **Ownership:** the instance that edits a buffer holds an advisory lock (`flock`) on the `lock`
+  file of its recovery directory. The kernel releases it when the process dies, even by
+  SIGKILL, so a reused process ID never makes abandoned data look owned (G8). A lock taken on a
+  lock file that its owner removed meanwhile is retried.
+- **Snapshot:** one line of JSON (format version, location, fingerprint of the file as read,
+  owning process ID and host name, the sequence number of the last transaction included, and
+  the text's length and BLAKE3 sum), then the text byte for byte, streamed from the rope's
+  chunks into a temporary file that is synced and renamed into place.
+- **Journal:** after each event, the core emits one journal record per transaction (sequence
+  number, edits as byte ranges, checksum) to the journal writer, one batch per buffer. The
+  writer is a thread of its own, because `write(2)`, `fsync`, and `flock` block; it appends
+  each batch with one `write(2)` as soon as it arrives and calls `fsync` after one second
+  without requests (`files.journal_sync_ms`, default 1000). A killed process therefore loses at
+  most the records not yet handed to the writer (milliseconds); power loss loses at most the
+  time since the last `fsync`. Records are newline-delimited JSON; each record's checksum
+  covers its own bytes.
+- **Compaction:** when a journal reaches 1 MiB or 10,000 records (Q14), after an overflow
+  ([§4.7](#47-dispatch-and-backpressure)), after the file was read or written again (its
+  fingerprint changed), or after a failed write, the writer writes a new snapshot from the
+  batch's rope clone and empties the journal. Replay skips records the snapshot already
+  includes, so a crash between the two steps loses nothing.
+- **Failures:** if a write, `fsync`, or compaction fails, or another instance holds the lock,
+  the buffer is marked `[unprotected]` in its status line and a warning appears, repeated at
+  most once a minute, until a write succeeds again.
 - **Recovery registry:** after every event batch, the loop publishes an O(1) snapshot clone
   and the journal sequence number of each modified buffer into a `RecoveryRegistry`
-  (`Arc<std::sync::Mutex<...>>`, locked only for the publish itself). The panic hook and the
-  signal task cannot reach the `Editor` on the main task; they call `try_lock` on the
-  registry (recovering the data from a poisoned lock) and write final snapshots from it.
-- **Removal:** on save, on discarding changes, and on clean exit.
+  (`Arc<std::sync::Mutex<...>>`), skipping the publish rather than waiting if the lock is held.
+  The panic hook and the signal task cannot reach the `Editor` on the main task; they call
+  `try_lock` on the registry (taking the data from a poisoned lock, and skipping the snapshots
+  when the lock is held) and write final snapshots from it. After any exit other than a normal
+  quit, shutdown writes them as well, once the writer has stopped, so they are written even when
+  the loop ended (the terminal went away) before the signal task saw the signal. The writer
+  renames a compacted snapshot under the same lock and never replaces a newer final snapshot.
+- **Removal:** of this session's data on save, on discarding changes (`:e!`, or unloading a
+  buffer when `hidden` is off), and on a normal quit. Data left by another session stays until
+  the buffer's first change replaces it or the user deletes it.
 - **On open:** if recovery data exists for the location:
-  - and its owner process is alive, vied reports that the file is being edited by another `vied`
-    instance and offers: open read-only, edit anyway, or quit;
-  - otherwise vied replays the journal onto the snapshot, stopping at the first record with a
-    bad checksum, and offers: recover, show the differences in diff mode, delete the recovery
-    data, or open the file without recovering.
-- `:recover` and `vied -r` list and restore recovery data.
+  - and another instance holds its lock, vied reports that the file is being edited by another
+    `vied` instance (E325) and offers: open read-only, edit anyway, or quit;
+  - otherwise vied takes the lock, replays the journal onto the snapshot, stopping at the first
+    record that is torn, fails its checksum, is out of sequence, or does not fit the text, and
+    offers: open without recovering (the default), recover (one undo step), or delete the
+    recovery data. The question states whether the replay was complete or how many records and
+    bytes were lost, and warns when the file on disk no longer matches the snapshot's
+    fingerprint. "Show the differences" in diff mode is added in M6.5.
+- `vied -r` lists recovery data; `vied -r {file}` and `:recover` restore it without asking
+  (`:help :recover`).
 
 ---
 
@@ -1866,7 +1911,7 @@ trust the project.
 | `[search]` | Total search-cache memory (`cache_limit`), look-ahead for matches that span lines (`lookahead`) |
 | `[remote]` | Idle disconnect timeout, polling interval |
 | `[container]` | Engine (`podman`, the default, or `docker`), `devcontainer` CLI path |
-| `[files]` | Recovery journal sync interval, large-file limits, binary detection |
+| `[files]` | Maximum file size (`max_file_size_mib`), recovery journal sync interval, binary detection |
 | `[persist]` | Persistence skip list, register persistence |
 | `[log]` | Log level |
 
@@ -1924,15 +1969,23 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
   `tracing-appender`'s non-blocking writer keeps writes off the event loop. The level comes
   from `--log-level`, then the `VIED_LOG` environment variable, then configuration (default
   `warn`).
+- The state directory and its `log` and `crash` directories have mode 0700. vied refuses to
+  use any of them, or the log file, if it is a symbolic link or of the wrong kind, and sets
+  modes through an open handle checked to be the object the path names.
+- Log records, crash reports, and messages written to standard error quote file names and
+  other outside text, and users print them to terminals, so they show control characters in
+  visible form, as the screen does ([§21](#21-security-model)); only line breaks are kept.
 - Contracts panic in debug builds and are compiled out of release builds (D34), so contract
   violations do not reach the log; a boundary that detects a violated precondition in its body
-  logs it ([§5.3](#53-edits-transactions-and-change-sets)).
+  logs it with `core::violation::report`, at error level under the `vied::contract` target
+  ([§5.3](#53-edits-transactions-and-change-sets)).
 - User-facing messages go to the message area and `:messages`, not the log, and vice versa.
 - Logs never contain file contents, credentials, or agent conversation text at default levels;
   traces that include them require the `trace` level.
 - On panic, vied's hook writes final recovery snapshots from the recovery registry
-  ([§5.7](#57-crash-recovery)) and a crash report (backtrace, version, recent log lines) to
-  the state directory; ratatui's hook restores the terminal.
+  ([§5.7](#57-crash-recovery)) and a crash report (backtrace, version, recent log lines, each
+  cut to 1 KiB) to the state directory; ratatui's hook restores the terminal. The report's
+  contents are gathered only after the terminal is reset, because gathering them allocates.
 - `:Lsp log` and `:Agent log` show the captured stderr of language servers and agents.
 
 ---
@@ -1991,9 +2044,11 @@ Configuration is parsed in two stages, so one mistake does not discard the rest 
 | Lazy start | Services start after the first frame |
 | Size safeguards | Large files skip tree-sitter; long lines stop at `synmaxcol` |
 
-**Benchmarks** (added in M1-M3): rope editing and undo, rendering a full screen of highlighted
-text, search over large buffers, startup time, and keystroke-to-frame latency measured with a
-scripted terminal session. The benchmarking crate needs approval as a dev-dependency.
+**Benchmarks** (added in M1-M3, with `divan` in `benches/`): rope editing and undo, rendering a
+full screen of highlighted text, loading large files, memory use, journal records and
+snapshots, and search over large buffers. Startup time, keystroke-to-frame latency, and
+resident memory are measured with a scripted terminal session (an ignored test in
+`tests/pty.rs`). The M1 baseline is recorded in the implementation plan (M1 status).
 
 ---
 
@@ -2093,24 +2148,25 @@ The core stack (`AGENTS.md` §8.3) is approved. Crates marked **proposed** need 
 | `imara-diff` | 0.2.x | Apache-2.0 | Diff algorithm | Proposed |
 | `nucleo` | 0.5.x | MPL-2.0 | Fuzzy matching (runs its own `rayon` pool) | Proposed |
 | `ignore` | 0.4.x | Unlicense / MIT | Directory walking, gitignore | Proposed |
-| `notify` | 9.x | CC0-1.0 | Local file watching | Proposed |
+| `notify` | 9.x | CC0-1.0 | Local file watching | Approved (B2) |
 | `unicode-segmentation` | 1.x | MIT / Apache-2.0 | Grapheme clusters | Approved (B1) |
 | `unicode-width` | 0.2.x | MIT / Apache-2.0 | Display widths | Approved (B1) |
-| `encoding_rs` | 0.8.x | (Apache-2.0 / MIT) and BSD-3-Clause | Non-UTF-8 encodings | Proposed |
-| `arboard` | 3.x | MIT / Apache-2.0 | System clipboard | Proposed |
-| `serde_json` | 1.x | MIT / Apache-2.0 | State and recovery data | Proposed |
+| `encoding_rs` | 0.8.x | (Apache-2.0 / MIT) and BSD-3-Clause | Non-UTF-8 encodings | Approved (B2) |
+| `arboard` (no default features) | 3.x | MIT / Apache-2.0 | System clipboard | Approved (B2) |
+| `serde_json` | 1.x | MIT / Apache-2.0 | State and recovery data | Approved (B2) |
 | `clap` | 4.x | MIT / Apache-2.0 | Command-line arguments | Approved (B1) |
 | `tracing`, `tracing-appender`, `tracing-subscriber` (features `fmt`, `registry`, `tracing-log`) | 0.1.x / 0.2.x / 0.3.x | MIT | Logging, written on a background thread; forwards records from crates that use `log` | Approved (B1) |
 | `futures` | 0.3.x | MIT / Apache-2.0 | `BoxFuture`, stream utilities | Approved (B1) |
 | `bytes` | 1.x | MIT | Chunks in environment streams | Approved (B1) |
-| `blake3` | 1.x | CC0-1.0 / Apache-2.0 | Stable content hashes and file names (D37) | Proposed |
+| `blake3` | 1.x | CC0-1.0 / Apache-2.0 | Stable content hashes and file names (D37) | Approved (B2) |
 | `tokio-util` | 0.7.x | MIT | Cancellation tokens, codecs | Approved (B1) |
 | `slotmap` | 1.x | Zlib | Generational IDs for buffers and windows | Approved (B1) |
-| `nix` | latest | MIT | Safe signal handling for suspend | Proposed |
+| `rustix` (features `std`, `fs`, `system`) | 1.x | Apache-2.0 with LLVM exception / Apache-2.0 / MIT | `access(2)`, advisory locks, `O_NOFOLLOW`, the host name; later suspend | Approved (B2, in place of `nix`) |
 | `tempfile` (dev) | 3.x | MIT / Apache-2.0 | Tests | Approved (B1) |
 | `proptest` (dev) | 1.x | MIT / Apache-2.0 | Property tests | Approved (B1) |
 | `insta` (dev) | 1.x | Apache-2.0 | Snapshot tests | Approved (B1) |
 | `portable-pty` (dev) | 0.9.x | MIT | End-to-end tests of the binary in a pseudo-terminal | Approved (B1) |
+| `divan` (dev, no default features) | 0.1.x | MIT / Apache-2.0 | Benchmarks | Approved (B2) |
 
 All licenses listed are compatible with AGPL-3.0. The Claude ACP adapter (Apache-2.0) and the
 Antigravity CLI are separate programs that vied launches, not linked dependencies.
@@ -2181,7 +2237,7 @@ The hex editing mode (D33) follows in a 1.x release.
 | Q11 | Should Vim's `:source` run files of ex commands? | Deferred; configuration covers startup needs. |
 | Q12 | Is requiring Node.js 22 or newer for the Claude preset acceptable? | Yes: the official Claude ACP adapter is an npm package. A native Anthropic Messages API client was considered and not chosen (D14). |
 | Q13 | Is the default persistence skip list right? | As listed in [§18](#18-persistent-state); extend it with paths found during the self-hosting checkpoint. |
-| Q14 | Which journal sync interval and compaction limits? | `fsync` after 1 second of idle time; compact at 1 MiB of journal or 10,000 records; tune with benchmarks in M1. |
+| Q14 | Which journal sync interval and compaction limits? | `fsync` after 1 second of idle time; compact at 1 MiB of journal or 10,000 records. Kept after the M1 benchmarks: an `fsync` costs about 4 ms, a compaction snapshot of a 10,000-line buffer about 1 ms (of 1,000,000 lines, about 90 ms, on the writer thread), and replaying 10,000 records about 70 ms. |
 
 **Resolved during design review (2026-12-14)**
 
@@ -2291,6 +2347,9 @@ engine = "docker"          # default: "podman"
 
 [remote]
 idle_disconnect_minutes = 30
+
+[files]
+max_file_size_mib = 4096   # default: 1024
 ```
 
 ## Appendix C: References
@@ -2316,4 +2375,4 @@ idle_disconnect_minutes = 30
 |------|---------|
 | 2026-12-13 | Initial draft. |
 | 2026-12-14 | Revised after design review. Decided: LF-only buffer text with `crlf(false)` searches (D32); `binary` option in 1.0, hex mode in 1.x (D33); agent edits saved to disk and rejectable (D25, [§16.5](#165-reviewing-agent-changes)); edit journal for crash recovery (D26, [§5.7](#57-crash-recovery)); one trust decision per project covering language servers, with config approval tied to its hash (D29, [§17.1](#171-files-and-precedence)); `mouse=nvi`. Added: release-mode contracts and fail-safe boundaries (D34, [§5.3](#53-edits-transactions-and-change-sets)); non-blocking dispatch and interruptible long-running commands ([§4.7](#47-dispatch-and-backpressure), [§4.8](#48-long-running-commands-and-interrupts)); synchronous command searches (D36, [§7.4](#74-search)); recovery registry for the panic hook; terminal handoff that stops the input reader ([§8.5](#85-terminal-features)); streaming environment I/O and container requirements ([§10.1](#101-the-environment-abstraction), [§10.4](#104-devcontainer-environment)); two-stage configuration validation ([§17.3](#173-validation)); persistence skip list (D38, [§18](#18-persistent-state)); OSC 52 output rules ([§6.5](#65-registers-and-clipboard)); character-boundary checks and blockwise edits across wide characters ([§5.3](#53-edits-transactions-and-change-sets), [§6.4](#64-command-catalog)); `log`, `bytes`, and `blake3` dependencies; self-hosting checkpoint ([§25](#25-roadmap)). |
-| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). Decided: Podman as the default container engine, with Docker configurable (D39, [§10.4](#104-devcontainer-environment)); Zellij as the primary terminal multiplexer, with tmux still supported (D40, [§6.5](#65-registers-and-clipboard)). Revised D34: `contracts` is declared with `override_debug`, so contracts panic in debug and test builds and are compiled out of every release build, replacing `override_log`; removed the `log` dependency. Decided D41: a bounded look-ahead for matches that span lines, and a search cache kept current in place with a total memory limit ([§7.4](#74-search), [§7.5](#75-substitute-and-global)). M0 implementation: `EnvId`, `EnvPath`, and `Location` live in `core::location` and the core's clock in `core::clock` ([§4.5](#45-module-map)); base directories are resolved without `etcetera`, which cannot take an injected environment ([§17.1](#171-files-and-precedence)); log files are opened with mode 0600 and rotated by size ([§19](#19-logging-and-diagnostics)). |
+| 2026-12-16 | Renamed project from `via` to `vied` (including config/state paths and `VIED_LOG`). Decided: Podman as the default container engine, with Docker configurable (D39, [§10.4](#104-devcontainer-environment)); Zellij as the primary terminal multiplexer, with tmux still supported (D40, [§6.5](#65-registers-and-clipboard)). Revised D34: `contracts` is declared with `override_debug`, so contracts panic in debug and test builds and are compiled out of every release build, replacing `override_log`; removed the `log` dependency. Decided D41: a bounded look-ahead for matches that span lines, and a search cache kept current in place with a total memory limit ([§7.4](#74-search), [§7.5](#75-substitute-and-global)). M0 implementation: `EnvId`, `EnvPath`, and `Location` live in `core::location` and the core's clock in `core::clock` ([§4.5](#45-module-map)); base directories are resolved without `etcetera`, which cannot take an injected environment ([§17.1](#171-files-and-precedence)); log files are opened with mode 0600 and rotated by size ([§19](#19-logging-and-diagnostics)). M0 review: LF-only `ropey` features, a maximum file size, regular files only, and lazy loading of the files named on the command line ([§5.6](#56-loading-and-saving-files), [§17.2](#172-structure)); private state directories, sanitized logs, crash reports, and standard error, and violation logging ([§19](#19-logging-and-diagnostics)); Vim's read-only rule through `access(2)` ([§5.6](#56-loading-and-saving-files)). |

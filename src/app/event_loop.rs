@@ -25,6 +25,10 @@ const BATCH_BUDGET: Duration = Duration::from_millis(8);
 const SERVICE_BUDGET: usize = 64;
 /// The shortest time between two frames.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// The most events the loop takes from its channels before handling them. The channels are
+/// bounded, so while the loop is behind, their senders wait instead of the queue growing
+/// without limit.
+const PENDING_LIMIT: usize = 1024;
 
 /// Something the editor can be drawn on: the terminal, or a test double.
 pub trait Screen {
@@ -34,13 +38,29 @@ pub trait Screen {
     ///
     /// Returns the I/O error if drawing fails, for example because the terminal is gone.
     fn draw(&mut self, editor: &Editor) -> io::Result<()>;
+
+    /// Writes an escape sequence that is not drawn, such as OSC 52, between frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error if writing fails.
+    fn write_sequence(&mut self, sequence: &str) -> io::Result<()> {
+        let _ = sequence;
+        Ok(())
+    }
 }
 
-impl<B: ratatui::backend::Backend> Screen for ratatui::Terminal<B> {
+impl<B: ratatui::backend::Backend + io::Write> Screen for ratatui::Terminal<B> {
     fn draw(&mut self, editor: &Editor) -> io::Result<()> {
         ratatui::Terminal::draw(self, |frame| crate::ui::draw(frame, editor))
             .map(|_| ())
             .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn write_sequence(&mut self, sequence: &str) -> io::Result<()> {
+        let backend = self.backend_mut();
+        backend.write_all(sequence.as_bytes())?;
+        io::Write::flush(backend)
     }
 }
 
@@ -85,6 +105,11 @@ pub async fn run(
             last_draw = Some(now);
             dirty = false;
         }
+        for sequence in dispatcher.take_terminal_writes() {
+            if let Err(error) = screen.write_sequence(&sequence) {
+                tracing::warn!(%error, "could not write to the terminal");
+            }
+        }
         if let Some(effects) = startup.take() {
             for effect in effects {
                 if let Some(status) = dispatcher.dispatch(effect, &mut feedback) {
@@ -119,24 +144,8 @@ pub async fn run(
             }
         }
 
-        // Take what is already available, within the budget.
         let started = Instant::now();
-        while input_open && started.elapsed() < BATCH_BUDGET {
-            match channels.input.try_recv() {
-                Ok(event) => pending.push_back(Event::Terminal(event)),
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    input_open = false;
-                    pending.push_back(Event::Shutdown(ShutdownReason::Hangup));
-                }
-            }
-        }
-        for _ in 0..SERVICE_BUDGET {
-            match channels.services.try_recv() {
-                Ok(message) => pending.push_back(Event::Service(message)),
-                Err(_) => break,
-            }
-        }
+        take_available(&mut pending, &mut channels, &mut input_open, started);
 
         while let Some(event) = pending.pop_front() {
             for effect in editor.handle(event) {
@@ -155,10 +164,39 @@ pub async fn run(
     }
 }
 
+/// Takes the events that are already available, within the time budget and while fewer than
+/// [`PENDING_LIMIT`] events are waiting.
+fn take_available(
+    pending: &mut VecDeque<Event>,
+    channels: &mut LoopChannels,
+    input_open: &mut bool,
+    started: Instant,
+) {
+    while *input_open && pending.len() < PENDING_LIMIT && started.elapsed() < BATCH_BUDGET {
+        match channels.input.try_recv() {
+            Ok(event) => pending.push_back(Event::Terminal(event)),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *input_open = false;
+                pending.push_back(Event::Shutdown(ShutdownReason::Hangup));
+            }
+        }
+    }
+    for _ in 0..SERVICE_BUDGET {
+        if pending.len() >= PENDING_LIMIT {
+            break;
+        }
+        match channels.services.try_recv() {
+            Ok(message) => pending.push_back(Event::Service(message)),
+            Err(_) => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::buffer::FileMetadata;
+    use crate::core::buffer::{Buffer, FileMetadata, LoadState};
     use crate::core::clock::ManualClock;
     use crate::core::editor::EditorConfig;
     use crate::core::event::LoadedFile;
@@ -278,6 +316,17 @@ mod tests {
         let startup = h
             .editor
             .open(vec![location("/a"), location("/b"), location("/c")]);
+        // Fill the queue, so that reading the first file cannot be requested.
+        let mut feedback = Vec::new();
+        let _ = h.dispatcher.dispatch(
+            Effect::LoadFile {
+                buffer: crate::core::buffer::BufferId::default(),
+                location: location("/other"),
+                binary: false,
+            },
+            &mut feedback,
+        );
+        assert!(feedback.is_empty());
         drop(h.input); // then the loop shuts down as if the terminal hung up
         let mut screen = CountingScreen::default();
         let channels = h.channels.take().expect("channels");
@@ -296,6 +345,41 @@ mod tests {
             .map(|m| m.text().to_string())
             .unwrap_or_default();
         assert!(message.contains("busy"), "{message}");
+        // No buffer waits for a read that was never requested (finding M0-1.2).
+        assert_eq!(
+            h.editor.current_buffer().map(Buffer::load_state),
+            Some(LoadState::NotLoaded)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pending_queue_is_bounded() {
+        let mut h = harness(1);
+        let mut channels = h.channels.take().expect("channels");
+        for _ in 0..10 {
+            h.input
+                .send(TerminalEvent::FocusGained)
+                .await
+                .expect("receiver alive");
+        }
+        let mut pending: VecDeque<Event> = (0..PENDING_LIMIT)
+            .map(|_| Event::Terminal(TerminalEvent::FocusLost))
+            .collect();
+        let mut input_open = true;
+        take_available(&mut pending, &mut channels, &mut input_open, Instant::now());
+        assert_eq!(
+            pending.len(),
+            PENDING_LIMIT,
+            "a full queue takes nothing more"
+        );
+
+        pending.truncate(PENDING_LIMIT - 3);
+        take_available(&mut pending, &mut channels, &mut input_open, Instant::now());
+        assert_eq!(pending.len(), PENDING_LIMIT);
+        assert!(
+            channels.input.try_recv().is_ok(),
+            "the rest stays in the bounded channel"
+        );
     }
 
     #[tokio::test(start_paused = true)]

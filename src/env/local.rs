@@ -11,7 +11,8 @@ use tokio_util::io::ReaderStream;
 
 use super::{
     ByteStream, Child, ChildControl, CommandSpec, DirEntry, EnvError, EnvId, EnvOp, EnvPath,
-    Environment, FileKind, FileStat, ProcessStatus, RemoveKind, StdioSpec,
+    Environment, FileKind, FileStat, ProcessStatus, RemoveKind, StdioSpec, WriteOptions,
+    WriteReport,
 };
 
 /// Size of the chunks a local file is read in.
@@ -30,7 +31,7 @@ impl LocalEnv {
     }
 }
 
-fn kind_of(file_type: std::fs::FileType) -> FileKind {
+pub(super) fn kind_of(file_type: std::fs::FileType) -> FileKind {
     if file_type.is_file() {
         FileKind::File
     } else if file_type.is_dir() {
@@ -39,6 +40,29 @@ fn kind_of(file_type: std::fs::FileType) -> FileKind {
         FileKind::Symlink
     } else {
         FileKind::Other
+    }
+}
+
+/// Vim's rule for 'readonly' (`readfile()` in Vim's `fileio.c`): a file is read-only if it has
+/// no write permission bits, or if `access(2)` denies the user write access (ownership, ACLs, a
+/// read-only file system). The permission bits matter for root, whom `access(2)` lets write
+/// any file.
+pub(super) fn is_read_only(mode: u32, writable: bool) -> bool {
+    mode & 0o222 == 0 || !writable
+}
+
+/// Accepts regular files only: a directory is reported as such, and anything else (FIFOs,
+/// sockets, devices) as invalid input.
+fn check_regular(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    if metadata.is_file() {
+        Ok(())
+    } else if metadata.is_dir() {
+        Err(std::io::Error::from(std::io::ErrorKind::IsADirectory))
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
     }
 }
 
@@ -57,9 +81,16 @@ impl Environment for LocalEnv {
 
     fn read_stream<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<ByteStream, EnvError>> {
         async move {
-            let file = tokio::fs::File::open(path.to_local())
-                .await
-                .map_err(|e| EnvError::io(EnvOp::Read, Some(path), e))?;
+            let local = path.to_local();
+            let err = |e| EnvError::io(EnvOp::Read, Some(path), e);
+            // Checked before opening, because opening a FIFO waits for a writer and opening a
+            // device can have effects; and again on the open file, which may have been
+            // replaced in between.
+            let named = tokio::fs::metadata(&local).await.map_err(err)?;
+            check_regular(&named).map_err(err)?;
+            let file = tokio::fs::File::open(&local).await.map_err(err)?;
+            let opened = file.metadata().await.map_err(err)?;
+            check_regular(&opened).map_err(err)?;
             let owned = path.clone();
             let stream = ReaderStream::with_capacity(file, READ_CHUNK)
                 .map(move |chunk| chunk.map_err(|e| EnvError::io(EnvOp::Read, Some(&owned), e)));
@@ -70,16 +101,22 @@ impl Environment for LocalEnv {
 
     fn stat<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<FileStat, EnvError>> {
         async move {
-            let meta = tokio::fs::metadata(path.to_local())
-                .await
-                .map_err(|e| EnvError::io(EnvOp::Stat, Some(path), e))?;
+            let local = path.to_local();
+            let (meta, writable) = tokio::task::spawn_blocking(move || {
+                let meta = std::fs::metadata(&local)?;
+                let writable = rustix::fs::access(&local, rustix::fs::Access::WRITE_OK).is_ok();
+                Ok((meta, writable))
+            })
+            .await
+            .unwrap_or_else(|join| Err(std::io::Error::other(join.to_string())))
+            .map_err(|e| EnvError::io(EnvOp::Stat, Some(path), e))?;
             let mode = meta.permissions().mode();
             Ok(FileStat {
                 kind: kind_of(meta.file_type()),
                 size: meta.len(),
                 modified: meta.modified().ok(),
                 mode,
-                read_only: mode & 0o222 == 0,
+                read_only: is_read_only(mode, writable),
             })
         }
         .boxed()
@@ -139,6 +176,15 @@ impl Environment for LocalEnv {
             result.map_err(|e| EnvError::io(EnvOp::Remove, Some(path), e))
         }
         .boxed()
+    }
+
+    fn write_stream<'a>(
+        &'a self,
+        path: &'a EnvPath,
+        data: ByteStream,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<WriteReport, EnvError>> {
+        super::local_write::write(path, data, options).boxed()
     }
 
     fn canonicalize<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<EnvPath, EnvError>> {
@@ -228,5 +274,20 @@ impl ChildControl for LocalChild {
 
     fn id(&self) -> Option<u32> {
         self.child.id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_follows_vims_rule() {
+        // Writable by the user and with write bits: not read-only.
+        assert!(!is_read_only(0o644, true));
+        // No write bits: read-only, even for root, whom access(2) lets write.
+        assert!(is_read_only(0o444, true));
+        // Write bits for someone else only (finding M0-1.6): read-only.
+        assert!(is_read_only(0o644, false));
     }
 }

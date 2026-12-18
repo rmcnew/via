@@ -1,0 +1,482 @@
+# Motions (plan M1.4; :help motion.txt). Search motions come in M2.4.
+
+# Left-right motions (:help left-right-motions).
+
+[[case]]
+name = "l_moves_right_and_stops_at_the_last_character"
+help = "l"
+before = "a|bc"
+keys = "5l"
+after = "ab|c"
+
+[[case]]
+name = "h_moves_left_and_stops_at_the_first_column"
+help = "h"
+before = "ab|c"
+keys = "9h"
+after = "|abc"
+
+[[case]]
+name = "h_and_l_move_over_multibyte_and_wide_characters"
+help = "h"
+before = "|aé日b"
+keys = "3l"
+after = "aé日|b"
+
+[[case]]
+name = "h_steps_back_over_a_wide_character"
+help = "h"
+before = "a日|b"
+keys = "h"
+after = "a|日b"
+
+[[case]]
+name = "space_moves_to_the_next_line_with_whichwrap"
+help = "<Space>"
+before = "a|b\ncd"
+keys = "2<Space>"
+after = "ab\nc|d"
+
+[[case]]
+name = "backspace_moves_to_the_previous_line_with_whichwrap"
+help = "<BS>"
+before = "ab\n|cd"
+keys = "<BS>"
+after = "a|b\ncd"
+
+[[case]]
+name = "zero_goes_to_the_first_column"
+help = "0"
+before = "  ab|c"
+keys = "0"
+after = "|  abc"
+
+[[case]]
+name = "caret_goes_to_the_first_non_blank"
+help = "^"
+before = "\t  a|bc"
+keys = "^"
+after = "\t  |abc"
+
+[[case]]
+name = "caret_on_a_blank_line_goes_to_its_end"
+help = "^"
+before = "|   "
+keys = "^"
+after = "  | "
+
+[[case]]
+name = "dollar_goes_to_the_last_character"
+help = "$"
+before = "|abc\ndef\nghi"
+keys = "$"
+after = "ab|c\ndef\nghi"
+
+[[case]]
+name = "dollar_with_a_count_goes_down"
+help = "$"
+before = "|abc\ndef\nghi"
+keys = "2$"
+after = "abc\nde|f\nghi"
+
+[[case]]
+name = "g_underscore_goes_to_the_last_non_blank"
+help = "g_"
+before = "|abc  \ndef  "
+keys = "2g_"
+after = "abc  \nde|f  "
+
+[[case]]
+name = "bar_goes_to_a_screen_column"
+help = "bar"
+before = "|\tabc"
+keys = "10|"
+after = "\ta|bc"
+
+[[case]]
+name = "bar_past_the_end_goes_to_the_last_character"
+help = "bar"
+before = "|abc"
+keys = "99|"
+after = "ab|c"
+
+[[case]]
+name = "f_finds_a_character"
+help = "f"
+before = "|a,b,c,d"
+keys = "2f,"
+after = "a,b|,c,d"
+
+[[case]]
+name = "f_that_fails_does_not_move"
+help = "f"
+before = "|a,b"
+keys = "3f,"
+after = "|a,b"
+
+[[case]]
+name = "big_f_finds_backward"
+help = "F"
+before = "a,b,c|,d"
+keys = "F,"
+after = "a,b|,c,d"
+
+[[case]]
+name = "t_stops_before_the_character"
+help = "t"
+before = "|abc)"
+keys = "t)"
+after = "ab|c)"
+
+[[case]]
+name = "big_t_stops_after_the_character"
+help = "T"
+before = "(abc|"
+keys = "T("
+after = "(|abc"
+
+[[case]]
+name = "semicolon_repeats_t_past_an_adjacent_match"
+help = "cpo-;"
+before = "|a,b,c"
+keys = "t,;"
+after = "a,|b,c"
+
+[[case]]
+name = "semicolon_and_comma_repeat_f"
+help = ";"
+before = "|a,b,c,d"
+keys = "f,;;,"
+after = "a,b|,c,d"
+
+[[case]]
+name = "f_finds_a_multibyte_character"
+help = "f"
+before = "|aé日bé"
+keys = "2fé"
+after = "aé日b|é"
+
+# Up-down motions (:help up-down-motions).
+
+[[case]]
+name = "j_keeps_the_column"
+help = "j"
+before = "ab|cdef\nab\nabcdef"
+keys = "jj"
+after = "abcdef\nab\nab|cdef"
+
+[[case]]
+name = "j_past_the_last_line_fails_and_does_not_move"
+help = "j"
+before = "a\n|b"
+keys = "j"
+after = "a\n|b"
+
+[[case]]
+name = "j_with_a_count_stops_at_the_last_line"
+help = "j"
+before = "|a\nb\nc"
+keys = "9j"
+after = "a\nb\n|c"
+
+[[case]]
+name = "j_keeps_the_screen_column_across_tabs"
+help = "j"
+before = "abcdefgh|ij\n\tx"
+keys = "j"
+after = "abcdefghij\n\t|x"
+
+[[case]]
+name = "j_after_dollar_stays_at_line_ends"
+help = "$"
+before = "|ab\nabcd\nabc"
+keys = "$jj"
+after = "ab\nabcd\nab|c"
+
+[[case]]
+name = "plus_and_minus_go_to_first_non_blanks"
+help = "+"
+before = "|a\n  b\n    c"
+keys = "2+-"
+after = "a\n  |b\n    c"
+
+[[case]]
+name = "enter_goes_down_to_the_first_non_blank"
+help = "<CR>"
+before = "|a\n  b"
+keys = "<CR>"
+after = "a\n  |b"
+
+[[case]]
+name = "underscore_with_a_count_goes_down"
+help = "_"
+before = "|a\n  b\n  c"
+keys = "3_"
+after = "a\n  b\n  |c"
+
+[[case]]
+name = "big_g_goes_to_the_last_line"
+help = "G"
+before = "|a\nb\n  c"
+keys = "G"
+after = "a\nb\n  |c"
+
+[[case]]
+name = "big_g_with_a_count_goes_to_that_line"
+help = "G"
+before = "a\nb\n|c"
+keys = "1G"
+after = "|a\nb\nc"
+
+[[case]]
+name = "gg_with_a_count_past_the_end_goes_to_the_last_line"
+help = "gg"
+before = "|a\nb"
+keys = "9gg"
+after = "a\n|b"
+
+[[case]]
+name = "count_percent_goes_to_a_fraction_of_the_file"
+help = "N%"
+before = "|1\n2\n3\n4\n5\n6\n7\n8\n9\n10"
+keys = "50%"
+after = "1\n2\n3\n4\n|5\n6\n7\n8\n9\n10"
+
+[[case]]
+name = "gj_moves_by_screen_line_in_a_wrapped_line"
+help = "gj"
+before = "|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nb"
+keys = "gj"
+after = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|aaaaaaaaaaaaaaaaaaaaaaaa\nb"
+
+[[case]]
+name = "gk_moves_up_by_screen_line"
+help = "gk"
+before = "a\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|aaa"
+keys = "gk"
+after = "a\naaa|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+# Word motions (:help word-motions).
+
+[[case]]
+name = "w_moves_to_the_next_word"
+help = "w"
+before = "|foo.bar baz"
+keys = "w"
+after = "foo|.bar baz"
+
+[[case]]
+name = "w_with_a_count_crosses_lines"
+help = "w"
+before = "|one two\nthree four"
+keys = "3w"
+after = "one two\nthree |four"
+
+[[case]]
+name = "w_stops_at_an_empty_line"
+help = "word"
+before = "|one\n\ntwo"
+keys = "w"
+after = "one\n|\ntwo"
+
+[[case]]
+name = "big_w_skips_punctuation"
+help = "WORD"
+before = "|foo.bar baz"
+keys = "W"
+after = "foo.bar |baz"
+
+[[case]]
+name = "b_moves_to_the_start_of_the_word"
+help = "b"
+before = "foo.bar ba|z"
+keys = "3b"
+after = "foo|.bar baz"
+
+[[case]]
+name = "big_b_moves_back_by_words"
+help = "B"
+before = "foo.bar ba|z"
+keys = "2B"
+after = "|foo.bar baz"
+
+[[case]]
+name = "e_moves_to_the_end_of_the_word"
+help = "e"
+before = "|foo.bar baz"
+keys = "e"
+after = "fo|o.bar baz"
+
+[[case]]
+name = "e_skips_an_empty_line"
+help = "e"
+before = "fo|o\n\nbar"
+keys = "e"
+after = "foo\n\nba|r"
+
+[[case]]
+name = "big_e_moves_to_the_end_of_the_word"
+help = "E"
+before = "|foo.bar baz"
+keys = "E"
+after = "foo.ba|r baz"
+
+[[case]]
+name = "ge_moves_to_the_previous_word_end"
+help = "ge"
+before = "foo.bar ba|z"
+keys = "ge"
+after = "foo.ba|r baz"
+
+[[case]]
+name = "big_ge_moves_to_the_previous_word_end"
+help = "gE"
+before = "foo bar.ba|z"
+keys = "gE"
+after = "fo|o bar.baz"
+
+[[case]]
+name = "w_treats_cjk_as_its_own_class"
+help = "word"
+before = "|abc日本語def"
+keys = "w"
+after = "abc|日本語def"
+
+[[case]]
+name = "w_at_the_end_of_the_buffer_fails"
+help = "w"
+before = "one tw|o"
+keys = "w"
+after = "one tw|o"
+
+# Text object motions (:help object-motions).
+
+[[case]]
+name = "close_paren_goes_to_the_next_sentence"
+help = ")"
+before = "|One. Two three.  Four."
+keys = ")"
+after = "One. |Two three.  Four."
+
+[[case]]
+name = "open_paren_goes_to_the_sentence_start"
+help = "("
+before = "One. Two three.  Fo|ur."
+keys = "2("
+after = "One. |Two three.  Four."
+
+[[case]]
+name = "close_brace_goes_to_the_next_blank_line"
+help = "}"
+before = "|a\nb\n\nc\n\nd"
+keys = "}"
+after = "a\nb\n|\nc\n\nd"
+
+[[case]]
+name = "close_brace_with_a_count"
+help = "}"
+before = "|a\nb\n\nc\n\nd"
+keys = "2}"
+after = "a\nb\n\nc\n|\nd"
+
+[[case]]
+name = "close_brace_at_the_last_paragraph_goes_to_the_end"
+help = "}"
+before = "a\n\n|b\nc"
+keys = "}"
+after = "a\n\nb\n|c"
+
+[[case]]
+name = "open_brace_goes_to_the_previous_blank_line"
+help = "{"
+before = "a\n\nb\n|c"
+keys = "{"
+after = "a\n|\nb\nc"
+
+[[case]]
+name = "section_motions_find_braces_in_column_zero"
+help = "]]"
+before = "|x\n{\n}\ny\n{\n}"
+keys = "]]"
+after = "x\n|{\n}\ny\n{\n}"
+
+[[case]]
+name = "section_backward"
+help = "[["
+before = "{\n}\n{\n|x\n}"
+keys = "[["
+after = "{\n}\n|{\nx\n}"
+
+[[case]]
+name = "section_end_forward"
+help = "]["
+before = "|{\nx\n}\n{\n}"
+keys = "]["
+after = "{\nx\n|}\n{\n}"
+
+# Various motions (:help various-motions).
+
+[[case]]
+name = "percent_jumps_to_the_matching_bracket"
+help = "%"
+before = "|if (a[1] == b) {"
+keys = "%"
+after = "if (a[1] == b|) {"
+
+[[case]]
+name = "percent_jumps_back"
+help = "%"
+before = "f(a, (b)|)"
+keys = "%"
+after = "f|(a, (b))"
+
+[[case]]
+name = "percent_finds_the_next_bracket_on_the_line"
+help = "%"
+before = "|ab [c] d"
+keys = "%"
+after = "ab [c|] d"
+
+[[case]]
+name = "percent_without_a_bracket_fails"
+help = "%"
+before = "|abc"
+keys = "%"
+after = "|abc"
+
+[[case]]
+name = "percent_across_lines"
+help = "%"
+before = "|{\n  x\n}"
+keys = "%"
+after = "{\n  x\n|}"
+
+[[case]]
+name = "bracket_paren_goes_to_the_unmatched_paren"
+help = "[("
+before = "f(a, (b), |c)"
+keys = "[("
+after = "f|(a, (b), c)"
+
+[[case]]
+name = "bracket_brace_goes_to_the_unmatched_close_brace"
+help = "]}"
+before = "{ a { b } |c }"
+keys = "]}"
+after = "{ a { b } c |}"
+
+# Edges: empty buffers and lines.
+
+[[case]]
+name = "motions_in_an_empty_buffer_stay_put"
+help = "motion.txt"
+before = "|"
+keys = "lhjkwbe$0G"
+after = "|"
+
+[[case]]
+name = "dollar_on_an_empty_line"
+help = "$"
+before = "a\n|\nb"
+keys = "$"
+after = "a\n|\nb"

@@ -1,19 +1,33 @@
 //! Effect dispatch (design §4.7, D35).
 //!
 //! The event loop never waits for a service. Requests go out with `try_send` on bounded
-//! channels; when a queue is full the request fails at once with a "busy" message for the core
-//! instead of blocking. Latest-wins work (syntax, search previews, picker queries, arriving with
-//! M2 and M3) goes through a [`LatestSlot`], where a newer request replaces an older one.
+//! channels; when a queue is full the request fails at once instead of blocking, and the core
+//! is told so: a file that could not be queued for reading gets a [`LoadFailureKind::Busy`]
+//! result, so its buffer never waits for a read that will not happen. Latest-wins work (syntax,
+//! search previews, picker queries, arriving with M2 and M3) goes through a [`LatestSlot`],
+//! where a newer request replaces an older one.
+//!
+//! Journal batches that cannot be queued are not retried: the buffer is marked for a resync,
+//! its next batch makes the journal writer start a new snapshot from that batch's text, and
+//! meanwhile the editor shows the buffer as unprotected. Requests to find or remove recovery
+//! data must not be lost or reordered, so they wait in a backlog that is sent first.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc as std_mpsc;
 
 use futures::StreamExt;
 use tokio::sync::{mpsc, watch};
 use tokio_util::time::DelayQueue;
 use tokio_util::time::delay_queue::Key;
 
-use crate::core::event::{Effect, Event, ExitStatus, ServiceMessage, ServiceName, TimerId};
+use crate::clipboard::ClipboardRequest;
+use crate::core::buffer::BufferId;
+use crate::core::event::{
+    Effect, Event, ExitStatus, JournalBatch, LoadFailure, LoadFailureKind, ServiceMessage, TimerId,
+    WriteFailure,
+};
 use crate::files::FileRequest;
+use crate::persist::{PersistRequest, RecoveryRegistry};
 
 /// A one-slot channel where each new value replaces the previous one: a worker always sees the
 /// newest request, and older ones are dropped unprocessed.
@@ -51,8 +65,17 @@ impl<T> LatestSlot<T> {
 #[derive(Debug)]
 pub struct Dispatcher {
     files: mpsc::Sender<FileRequest>,
+    clipboard: Option<std_mpsc::SyncSender<ClipboardRequest>>,
     timers: DelayQueue<TimerId>,
     timer_keys: HashMap<TimerId, Key>,
+    /// Escape sequences for the terminal (OSC 52), written between frames.
+    terminal_writes: Vec<String>,
+    persist: Option<std_mpsc::SyncSender<PersistRequest>>,
+    registry: Option<RecoveryRegistry>,
+    /// Buffers whose journal batches were lost to a full queue.
+    resync: HashSet<BufferId>,
+    /// Find and remove requests waiting for room in the writer's queue, in order.
+    backlog: VecDeque<PersistRequest>,
 }
 
 impl Dispatcher {
@@ -61,24 +84,212 @@ impl Dispatcher {
     pub fn new(files: mpsc::Sender<FileRequest>) -> Self {
         Self {
             files,
+            clipboard: None,
             timers: DelayQueue::new(),
             timer_keys: HashMap::new(),
+            terminal_writes: Vec::new(),
+            persist: None,
+            registry: None,
+            resync: HashSet::new(),
+            backlog: VecDeque::new(),
         }
     }
 
+    /// Sends recovery requests to the journal writer, and publishes each journal batch's text
+    /// in `registry` for final snapshots.
+    #[must_use]
+    pub fn with_persist(
+        mut self,
+        persist: std_mpsc::SyncSender<PersistRequest>,
+        registry: RecoveryRegistry,
+    ) -> Self {
+        self.persist = Some(persist);
+        self.registry = Some(registry);
+        self
+    }
+
+    /// Asks the journal writer to stop; a clean exit removes this session's recovery data.
+    /// Never waits: if the writer's queue is full, it stops when the queue closes and keeps
+    /// the data.
+    pub fn stop_persist(&mut self, clean: bool) {
+        if self.flush_backlog()
+            && let Some(persist) = &self.persist
+            && persist
+                .try_send(PersistRequest::Shutdown { clean })
+                .is_err()
+        {
+            tracing::warn!("could not ask the journal writer to stop");
+        }
+        self.persist = None;
+    }
+
+    /// Sends the backlog of recovery requests; returns `true` once it is empty.
+    fn flush_backlog(&mut self) -> bool {
+        let Some(persist) = &self.persist else {
+            self.backlog.clear();
+            return true;
+        };
+        while let Some(request) = self.backlog.pop_front() {
+            match persist.try_send(request) {
+                Ok(()) => {}
+                Err(std_mpsc::TrySendError::Full(request)) => {
+                    self.backlog.push_front(request);
+                    return false;
+                }
+                Err(std_mpsc::TrySendError::Disconnected(_)) => {
+                    tracing::warn!("the journal writer has stopped");
+                    self.backlog.clear();
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
+    fn journal(&mut self, mut batch: Box<JournalBatch>, feedback: &mut Vec<Event>) {
+        if let Some(registry) = &self.registry {
+            registry.publish(batch.buffer, &batch.text, batch.seq);
+        }
+        let buffer = batch.buffer;
+        if self.resync.contains(&buffer) {
+            batch.resync = true;
+        }
+        let problem = if self.persist.is_none() {
+            None
+        } else if !self.flush_backlog() {
+            Some("the journal writer is busy")
+        } else {
+            match self
+                .persist
+                .as_ref()
+                .map(|persist| persist.try_send(PersistRequest::Journal(batch)))
+            {
+                Some(Ok(())) | None => {
+                    self.resync.remove(&buffer);
+                    None
+                }
+                Some(Err(std_mpsc::TrySendError::Full(_))) => Some("the journal writer is busy"),
+                Some(Err(std_mpsc::TrySendError::Disconnected(_))) => {
+                    Some("the journal writer has stopped")
+                }
+            }
+        };
+        if let Some(problem) = problem {
+            self.resync.insert(buffer);
+            feedback.push(Event::Service(ServiceMessage::RecoveryStatus {
+                buffer,
+                problem: Some(problem.to_string()),
+            }));
+        }
+    }
+
+    /// Queues a find or remove request behind any backlog.
+    fn persist_in_order(&mut self, request: PersistRequest, feedback: &mut Vec<Event>) {
+        if self.persist.is_none() {
+            if let PersistRequest::Find {
+                buffer,
+                explicit: true,
+                ..
+            } = request
+            {
+                feedback.push(Event::Service(ServiceMessage::RecoveryFound {
+                    buffer,
+                    explicit: true,
+                    found: None,
+                }));
+            }
+            return;
+        }
+        self.backlog.push_back(request);
+        let _ = self.flush_backlog();
+    }
+
+    /// Sends clipboard requests to the clipboard service.
+    #[must_use]
+    pub fn with_clipboard(mut self, clipboard: std_mpsc::SyncSender<ClipboardRequest>) -> Self {
+        self.clipboard = Some(clipboard);
+        self
+    }
+
+    /// Takes the escape sequences waiting to be written to the terminal.
+    pub fn take_terminal_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.terminal_writes)
+    }
+
     /// Carries out one effect without waiting. Events the core must see in reply (such as a
-    /// "busy" message) are appended to `feedback`. Returns the exit status for
+    /// failed request) are appended to `feedback`. Returns the exit status for
     /// [`Effect::Exit`].
     pub fn dispatch(&mut self, effect: Effect, feedback: &mut Vec<Event>) -> Option<ExitStatus> {
         match effect {
-            Effect::LoadFile { buffer, location } => {
-                let request = FileRequest::Load { buffer, location };
+            Effect::LoadFile {
+                buffer,
+                location,
+                binary,
+            } => {
+                let request = FileRequest::Load {
+                    buffer,
+                    location,
+                    binary,
+                };
                 if let Err(error) = self.files.try_send(request) {
-                    tracing::warn!(%error, "file service queue full or closed");
-                    feedback.push(Event::Service(ServiceMessage::Busy {
-                        service: ServiceName::Files,
+                    tracing::warn!(%error, "could not queue a file to read");
+                    let (kind, detail) = match error {
+                        mpsc::error::TrySendError::Full(_) => {
+                            (LoadFailureKind::Busy, "the file service is busy")
+                        }
+                        mpsc::error::TrySendError::Closed(_) => {
+                            (LoadFailureKind::Other, "the file service has stopped")
+                        }
+                    };
+                    feedback.push(Event::Service(ServiceMessage::FileLoaded {
+                        buffer,
+                        result: Err(LoadFailure {
+                            kind,
+                            detail: detail.to_string(),
+                        }),
                     }));
                 }
+                None
+            }
+            Effect::WriteFile(request) => {
+                let reply = (request.buffer, request.revision, request.location.clone());
+                if let Err(error) = self.files.try_send(FileRequest::Write(request)) {
+                    tracing::warn!(%error, "could not queue a file to write");
+                    let (buffer, revision, location) = reply;
+                    feedback.push(Event::Service(ServiceMessage::FileWritten {
+                        buffer,
+                        revision,
+                        location,
+                        result: Err(WriteFailure::Busy),
+                    }));
+                }
+                None
+            }
+            Effect::CheckFile {
+                buffer,
+                location,
+                expected,
+            } => {
+                // A check that cannot be queued is skipped; the next one catches up.
+                let _ = self.files.try_send(FileRequest::Check {
+                    buffer,
+                    location,
+                    expected,
+                });
+                None
+            }
+            Effect::WatchFile { buffer, location } => {
+                if self
+                    .files
+                    .try_send(FileRequest::Watch { buffer, location })
+                    .is_err()
+                {
+                    tracing::warn!("could not queue a file to watch");
+                }
+                None
+            }
+            Effect::UnwatchFile { buffer } => {
+                let _ = self.files.try_send(FileRequest::Unwatch { buffer });
                 None
             }
             Effect::SetTimer { id, after } => {
@@ -93,6 +304,79 @@ impl Dispatcher {
                 if let Some(key) = self.timer_keys.remove(&id) {
                     self.timers.remove(&key);
                 }
+                None
+            }
+            Effect::SetClipboard {
+                selection,
+                text,
+                terminal: true,
+            } => {
+                // The core checked the size limit; a sequence is always built.
+                if let Some(sequence) = crate::ui::osc52::sequence(selection, text.as_str()) {
+                    self.terminal_writes.push(sequence);
+                }
+                None
+            }
+            Effect::SetClipboard {
+                selection,
+                text,
+                terminal: false,
+            } => {
+                let request = ClipboardRequest::Set { selection, text };
+                let failed = match &self.clipboard {
+                    Some(clipboard) => match clipboard.try_send(request) {
+                        Ok(()) => None,
+                        Err(
+                            std_mpsc::TrySendError::Full(request)
+                            | std_mpsc::TrySendError::Disconnected(request),
+                        ) => Some(request),
+                    },
+                    None => Some(request),
+                };
+                if let Some(ClipboardRequest::Set { selection, text }) = failed {
+                    tracing::warn!("could not queue a clipboard write");
+                    feedback.push(Event::Service(ServiceMessage::ClipboardWriteFailed {
+                        selection,
+                        text,
+                    }));
+                }
+                None
+            }
+            Effect::ReadClipboard { selection, request } => {
+                let sent = self.clipboard.as_ref().is_some_and(|c| {
+                    c.try_send(ClipboardRequest::Get { selection, request })
+                        .is_ok()
+                });
+                if !sent {
+                    feedback.push(Event::Service(ServiceMessage::ClipboardText {
+                        selection,
+                        request,
+                        text: None,
+                    }));
+                }
+                None
+            }
+            Effect::Journal(batch) => {
+                self.journal(batch, feedback);
+                None
+            }
+            Effect::FindRecovery {
+                buffer,
+                location,
+                explicit,
+                skip_listed,
+            } => {
+                let request = PersistRequest::Find {
+                    buffer,
+                    location,
+                    explicit,
+                    skip_listed,
+                };
+                self.persist_in_order(request, feedback);
+                None
+            }
+            Effect::RemoveRecovery { buffer, found } => {
+                self.persist_in_order(PersistRequest::Remove { buffer, found }, feedback);
                 None
             }
             Effect::Exit(status) => Some(status),
@@ -117,7 +401,6 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::buffer::BufferId;
     use crate::core::location::{EnvPath, Location};
     use std::time::Duration;
 
@@ -125,22 +408,48 @@ mod tests {
         Effect::LoadFile {
             buffer: BufferId::default(),
             location: Location::local(EnvPath::new("/f").expect("absolute path")),
+            binary: false,
+        }
+    }
+
+    fn failure(feedback: &[Event]) -> Option<(BufferId, LoadFailureKind)> {
+        match feedback {
+            [
+                Event::Service(ServiceMessage::FileLoaded {
+                    buffer,
+                    result: Err(failure),
+                }),
+            ] => Some((*buffer, failure.kind)),
+            _ => None,
         }
     }
 
     #[tokio::test]
-    async fn a_full_queue_produces_a_busy_message_instead_of_blocking() {
+    async fn a_full_queue_fails_the_load_instead_of_blocking() {
         let (tx, _rx) = mpsc::channel(1);
         let mut dispatcher = Dispatcher::new(tx);
         let mut feedback = Vec::new();
         assert_eq!(dispatcher.dispatch(load_effect(), &mut feedback), None);
         assert!(feedback.is_empty());
         assert_eq!(dispatcher.dispatch(load_effect(), &mut feedback), None);
+        // The buffer is told its file will not be read, so it never waits in Loading
+        // (finding M0-1.2).
         assert_eq!(
-            feedback,
-            [Event::Service(ServiceMessage::Busy {
-                service: ServiceName::Files
-            })]
+            failure(&feedback),
+            Some((BufferId::default(), LoadFailureKind::Busy))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_file_service_fails_the_load() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let mut dispatcher = Dispatcher::new(tx);
+        let mut feedback = Vec::new();
+        assert_eq!(dispatcher.dispatch(load_effect(), &mut feedback), None);
+        assert_eq!(
+            failure(&feedback),
+            Some((BufferId::default(), LoadFailureKind::Other))
         );
     }
 
@@ -182,6 +491,122 @@ mod tests {
         );
         let _ = dispatcher.dispatch(Effect::CancelTimer { id: TimerId(3) }, &mut feedback);
         assert!(!dispatcher.has_timers());
+    }
+
+    fn journal_effect(seq: u64) -> Effect {
+        Effect::Journal(Box::new(JournalBatch {
+            buffer: BufferId::default(),
+            location: Location::local(EnvPath::new("/f").expect("absolute path")),
+            fingerprint: None,
+            records: Vec::new(),
+            text: crate::core::text::Text::from("x"),
+            seq,
+            resync: false,
+            skip_listed: false,
+        }))
+    }
+
+    fn sent(requests: &std_mpsc::Receiver<PersistRequest>) -> Option<String> {
+        requests.try_recv().ok().map(|request| match request {
+            PersistRequest::Journal(batch) => {
+                format!(
+                    "journal {}{}",
+                    batch.seq,
+                    if batch.resync { " resync" } else { "" }
+                )
+            }
+            PersistRequest::Find { .. } => "find".to_string(),
+            PersistRequest::Remove { .. } => "remove".to_string(),
+            PersistRequest::Shutdown { clean } => format!("shutdown {clean}"),
+        })
+    }
+
+    fn busy(feedback: &[Event]) -> bool {
+        matches!(
+            feedback,
+            [Event::Service(ServiceMessage::RecoveryStatus { problem: Some(p), .. })]
+                if p.contains("busy")
+        )
+    }
+
+    #[tokio::test]
+    async fn a_full_journal_queue_marks_the_buffer_for_a_resync() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (persist, requests) = std_mpsc::sync_channel(1);
+        let registry = RecoveryRegistry::new();
+        let mut dispatcher = Dispatcher::new(tx).with_persist(persist, registry);
+        let mut feedback = Vec::new();
+        let _ = dispatcher.dispatch(journal_effect(1), &mut feedback);
+        assert!(feedback.is_empty());
+        // The queue is full: the batch is dropped and the buffer reported unprotected.
+        let _ = dispatcher.dispatch(journal_effect(2), &mut feedback);
+        assert!(busy(&feedback), "{feedback:?}");
+        feedback.clear();
+        assert_eq!(sent(&requests).as_deref(), Some("journal 1"));
+        // The next batch starts the journal again from its text.
+        let _ = dispatcher.dispatch(journal_effect(3), &mut feedback);
+        assert!(feedback.is_empty());
+        assert_eq!(sent(&requests).as_deref(), Some("journal 3 resync"));
+        let _ = dispatcher.dispatch(journal_effect(4), &mut feedback);
+        assert_eq!(sent(&requests).as_deref(), Some("journal 4"));
+    }
+
+    #[tokio::test]
+    async fn find_and_remove_requests_are_never_lost_or_reordered() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (persist, requests) = std_mpsc::sync_channel(1);
+        let mut dispatcher = Dispatcher::new(tx).with_persist(persist, RecoveryRegistry::new());
+        let mut feedback = Vec::new();
+        let location = Location::local(EnvPath::new("/f").expect("absolute path"));
+        let buffer = BufferId::default();
+        let _ = dispatcher.dispatch(journal_effect(1), &mut feedback);
+        let remove = Effect::RemoveRecovery {
+            buffer,
+            found: false,
+        };
+        let _ = dispatcher.dispatch(remove, &mut feedback);
+        let find = Effect::FindRecovery {
+            buffer,
+            location,
+            explicit: false,
+            skip_listed: false,
+        };
+        let _ = dispatcher.dispatch(find, &mut feedback);
+        assert!(feedback.is_empty(), "they wait in the backlog");
+        assert_eq!(sent(&requests).as_deref(), Some("journal 1"));
+        // A batch never overtakes the backlog.
+        let _ = dispatcher.dispatch(journal_effect(2), &mut feedback);
+        assert!(busy(&feedback));
+        assert_eq!(sent(&requests).as_deref(), Some("remove"));
+        let _ = dispatcher.dispatch(journal_effect(3), &mut feedback);
+        assert_eq!(sent(&requests).as_deref(), Some("find"));
+        let _ = dispatcher.dispatch(journal_effect(4), &mut feedback);
+        assert_eq!(sent(&requests).as_deref(), Some("journal 4 resync"));
+        dispatcher.stop_persist(true);
+        assert_eq!(sent(&requests).as_deref(), Some("shutdown true"));
+    }
+
+    #[tokio::test]
+    async fn without_a_journal_writer_an_explicit_find_finds_nothing() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut dispatcher = Dispatcher::new(tx);
+        let mut feedback = Vec::new();
+        let _ = dispatcher.dispatch(journal_effect(1), &mut feedback);
+        assert!(feedback.is_empty());
+        let find = Effect::FindRecovery {
+            buffer: BufferId::default(),
+            location: Location::local(EnvPath::new("/f").expect("absolute path")),
+            explicit: true,
+            skip_listed: false,
+        };
+        let _ = dispatcher.dispatch(find, &mut feedback);
+        assert!(matches!(
+            feedback.as_slice(),
+            [Event::Service(ServiceMessage::RecoveryFound {
+                found: None,
+                ..
+            })]
+        ));
     }
 
     #[tokio::test]

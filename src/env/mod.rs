@@ -8,6 +8,7 @@
 //! (`src/testing/conformance.rs`).
 
 mod local;
+mod local_write;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -21,6 +22,8 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::core::violation;
 
 pub use crate::core::location::{EnvId, EnvPath, Location, PathError};
 pub use local::LocalEnv;
@@ -46,6 +49,8 @@ pub enum EnvOp {
     Spawn,
     /// Waiting for or stopping a process.
     Process,
+    /// Writing a file.
+    Write,
 }
 
 impl fmt::Display for EnvOp {
@@ -60,6 +65,7 @@ impl fmt::Display for EnvOp {
             EnvOp::Canonicalize => "resolve",
             EnvOp::Spawn => "start",
             EnvOp::Process => "control process",
+            EnvOp::Write => "write",
         })
     }
 }
@@ -81,6 +87,10 @@ pub enum EnvErrorKind {
     TooLarge,
     /// The request was malformed.
     InvalidInput,
+    /// A chain of symbolic links is a loop or too long (`ELOOP`).
+    SymlinkLoop,
+    /// The file system is full.
+    StorageFull,
     /// Anything else.
     Other,
 }
@@ -94,6 +104,7 @@ impl From<io::ErrorKind> for EnvErrorKind {
             io::ErrorKind::IsADirectory => EnvErrorKind::IsADirectory,
             io::ErrorKind::NotADirectory => EnvErrorKind::NotADirectory,
             io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => EnvErrorKind::InvalidInput,
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => EnvErrorKind::StorageFull,
             _ => EnvErrorKind::Other,
         }
     }
@@ -101,17 +112,29 @@ impl From<io::ErrorKind> for EnvErrorKind {
 
 /// A failed environment operation.
 #[derive(Debug, thiserror::Error)]
-#[error("could not {op}{}: {source}", path_suffix(.path.as_ref()))]
+#[error(
+    "could not {op}{}: {source}{}",
+    path_suffix(.path.as_ref()),
+    backup_suffix(.backup.as_ref())
+)]
 pub struct EnvError {
     op: EnvOp,
     path: Option<EnvPath>,
     kind: EnvErrorKind,
+    /// Where a copy of the original file was kept, after a failed in-place write.
+    backup: Option<EnvPath>,
     #[source]
     source: io::Error,
 }
 
 fn path_suffix(path: Option<&EnvPath>) -> String {
     path.map(|p| format!(" \"{p}\"")).unwrap_or_default()
+}
+
+fn backup_suffix(backup: Option<&EnvPath>) -> String {
+    backup
+        .map(|p| format!("; the original file is kept in \"{p}\""))
+        .unwrap_or_default()
 }
 
 impl EnvError {
@@ -122,6 +145,7 @@ impl EnvError {
             op,
             path: path.cloned(),
             kind: source.kind().into(),
+            backup: None,
             source,
         }
     }
@@ -133,8 +157,22 @@ impl EnvError {
             op,
             path: path.cloned(),
             kind,
+            backup: None,
             source: io::Error::other(message.to_string()),
         }
+    }
+
+    /// Records where a copy of the original file was kept.
+    #[must_use]
+    pub fn with_backup(mut self, backup: EnvPath) -> Self {
+        self.backup = Some(backup);
+        self
+    }
+
+    /// Returns where a copy of the original file was kept after a failed in-place write.
+    #[must_use]
+    pub fn backup(&self) -> Option<&EnvPath> {
+        self.backup.as_ref()
     }
 
     /// Returns the operation that failed.
@@ -181,7 +219,9 @@ pub struct FileStat {
     pub modified: Option<SystemTime>,
     /// Its POSIX permission bits.
     pub mode: u32,
-    /// Whether nobody may write it (no write permission bits).
+    /// Whether the user may not write it, as Vim decides 'readonly': the file has no write
+    /// permission bits, or the system denies the user write access. Environments without
+    /// access checks use the permission bits alone.
     pub read_only: bool,
 }
 
@@ -453,13 +493,50 @@ impl Child {
     }
 }
 
+/// The most symbolic links followed when writing a file, as Linux's `MAXSYMLINKS`.
+pub const MAX_SYMLINKS: usize = 40;
+
+/// How [`Environment::write_stream`] wrote a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMethod {
+    /// A temporary file was renamed over the target.
+    Replaced,
+    /// The target was overwritten in place, keeping its hard links.
+    InPlace,
+}
+
+/// Options for [`Environment::write_stream`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WriteOptions {
+    /// The directory for the copy of the original made before an in-place write. Without
+    /// one, a file that must be written in place is not written.
+    pub backup_dir: Option<EnvPath>,
+}
+
+/// What [`Environment::write_stream`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteReport {
+    /// The file written: the target of any symbolic links.
+    pub target: EnvPath,
+    /// How it was written.
+    pub method: WriteMethod,
+    /// Whether the file did not exist before.
+    pub created: bool,
+    /// The number of bytes written.
+    pub bytes: u64,
+    /// The file's metadata after the write.
+    pub stat: FileStat,
+}
+
 /// A place where files live and processes run: the local machine, and later SSH hosts and
 /// containers.
 pub trait Environment: Send + Sync + fmt::Debug {
     /// The identifier used in locations and the status line.
     fn id(&self) -> EnvId;
 
-    /// Opens a file for reading as a stream of chunks.
+    /// Opens a regular file for reading as a stream of chunks. A directory fails with
+    /// [`EnvErrorKind::IsADirectory`] and other kinds of file (FIFOs, sockets, devices) with
+    /// [`EnvErrorKind::InvalidInput`], without being read.
     fn read_stream<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<ByteStream, EnvError>>;
 
     /// Returns a file's metadata, following symbolic links.
@@ -484,6 +561,24 @@ pub trait Environment: Send + Sync + fmt::Debug {
         path: &'a EnvPath,
         kind: RemoveKind,
     ) -> BoxFuture<'a, Result<(), EnvError>>;
+
+    /// Writes a file from a stream of chunks, safely (design §5.6, AGENTS §11).
+    ///
+    /// Symbolic links are followed (at most [`MAX_SYMLINKS`] of them) so that the link is
+    /// kept and its target written. Normally the data goes to a new temporary file in the
+    /// target's directory, which is synced, given the original's permissions (and owner
+    /// where permitted), and renamed over the target; the directory is synced afterwards.
+    /// A file with more than one hard link, or in a directory that cannot be written, is
+    /// written in place instead, after a copy of the original is made in
+    /// [`WriteOptions::backup_dir`]; if that write fails, the original is restored from the
+    /// copy, which is kept and named in the error. A failure at any step, and cancellation,
+    /// leave the target as it was and remove the temporary file.
+    fn write_stream<'a>(
+        &'a self,
+        path: &'a EnvPath,
+        data: ByteStream,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<WriteReport, EnvError>>;
 
     /// Resolves symbolic links and relative components.
     fn canonicalize<'a>(&'a self, path: &'a EnvPath) -> BoxFuture<'a, Result<EnvPath, EnvError>>;
@@ -519,6 +614,15 @@ fn checked_read(result: Result<Vec<u8>, EnvError>, limit: usize) -> Result<Vec<u
     result
 }
 
+/// Checks the result of a write.
+#[ensures(
+    ret.as_ref().is_err() || ret.as_ref().is_ok_and(|r| r.stat.kind == FileKind::File),
+    "a written file is a regular file"
+)]
+fn checked_write(result: Result<WriteReport, EnvError>) -> Result<WriteReport, EnvError> {
+    result
+}
+
 impl EnvHandle {
     /// Wraps an environment.
     #[must_use]
@@ -532,11 +636,13 @@ impl EnvHandle {
         self.env.id()
     }
 
-    /// Opens a file as a stream of chunks.
+    /// Opens a regular file as a stream of chunks.
     ///
     /// # Errors
     ///
-    /// Returns [`EnvError`] if the file cannot be opened.
+    /// Returns [`EnvError`] if the file cannot be opened, of kind
+    /// [`EnvErrorKind::IsADirectory`] for a directory and [`EnvErrorKind::InvalidInput`] for
+    /// other kinds of file that are not regular files.
     pub async fn read_stream(&self, path: &EnvPath) -> Result<ByteStream, EnvError> {
         self.env.read_stream(path).await
     }
@@ -546,19 +652,35 @@ impl EnvHandle {
     /// # Errors
     ///
     /// Returns [`EnvError`] if the file cannot be read, or one of kind
-    /// [`EnvErrorKind::TooLarge`] if it is larger than `limit`.
+    /// [`EnvErrorKind::TooLarge`] if it is larger than `limit`. In release builds, where the
+    /// contract below is not checked, a zero `limit` returns an error of kind
+    /// [`EnvErrorKind::InvalidInput`].
     ///
     /// # Panics
     ///
     /// In debug and test builds, panics if `limit` is zero (contract violation).
     pub async fn read_to_end(&self, path: &EnvPath, limit: usize) -> Result<Vec<u8>, EnvError> {
         check_read_limit(limit);
+        if limit == 0 {
+            violation::report(
+                "EnvHandle::read_to_end",
+                "a read limit is at least one byte",
+            );
+            return Err(EnvError::new(
+                EnvOp::Read,
+                Some(path),
+                EnvErrorKind::InvalidInput,
+                "the read limit is zero",
+            ));
+        }
         let result = async {
             let mut stream = self.env.read_stream(path).await?;
             let mut data = Vec::new();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk?;
-                if data.len() + chunk.len() > limit {
+                // `data` never exceeds `limit`, so the room left cannot underflow, and unlike
+                // `data.len() + chunk.len()` the comparison cannot overflow.
+                if chunk.len() > limit.saturating_sub(data.len()) {
                     return Err(EnvError::new(
                         EnvOp::Read,
                         Some(path),
@@ -601,6 +723,37 @@ impl EnvHandle {
         self.env.create_dir(path).await
     }
 
+    /// Writes a file safely from a stream of chunks, as [`Environment::write_stream`]
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the file cannot be written; the target is then unchanged, and
+    /// [`EnvError::backup`] names any copy of the original that was kept.
+    pub async fn write_stream(
+        &self,
+        path: &EnvPath,
+        data: ByteStream,
+        options: &WriteOptions,
+    ) -> Result<WriteReport, EnvError> {
+        checked_write(self.env.write_stream(path, data, options).await)
+    }
+
+    /// Writes a whole file from one piece of data; see [`EnvHandle::write_stream`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvError`] if the file cannot be written.
+    pub async fn write_bytes(
+        &self,
+        path: &EnvPath,
+        data: Bytes,
+        options: &WriteOptions,
+    ) -> Result<WriteReport, EnvError> {
+        let stream = futures::stream::once(async move { Ok(data) }).boxed();
+        self.write_stream(path, stream, options).await
+    }
+
     /// Renames a file or directory.
     ///
     /// # Errors
@@ -632,13 +785,24 @@ impl EnvHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`EnvError`] if the process cannot be started.
+    /// Returns [`EnvError`] if the process cannot be started. In release builds, where the
+    /// contract below is not checked, a command with no program returns an error of kind
+    /// [`EnvErrorKind::InvalidInput`].
     ///
     /// # Panics
     ///
     /// In debug and test builds, panics if the command has no program (contract violation).
     pub async fn spawn(&self, command: &CommandSpec) -> Result<Child, EnvError> {
         check_command(command);
+        if command.program().is_empty() {
+            violation::report("EnvHandle::spawn", "a process has a program to run");
+            return Err(EnvError::new(
+                EnvOp::Spawn,
+                None,
+                EnvErrorKind::InvalidInput,
+                "the command has no program",
+            ));
+        }
         self.env.spawn(command).await
     }
 }

@@ -1,2 +1,106 @@
 # vied
-A text editor
+
+A terminal text editor with Vim key bindings and grammar, written in async Rust.
+
+vied is at an early stage. It edits files with Vim's Normal, Insert, Replace, and Visual modes,
+operators, motions, text objects, counts, registers (including the system clipboard), macros,
+marks, the jump and change lists, and an undo tree. It saves files safely, notices when
+another program changes them, and journals every edit for crash recovery. The rest of the
+planned features are described in the
+[implementation plan](plans/implementation_plan_2026-12-16.md).
+
+## Usage
+
+```
+vied [OPTIONS] [FILE]...
+```
+
+| Option | Meaning |
+|--------|---------|
+| `-R` | Read-only: set `readonly` for every file, so writing needs `!` (as `vim -R`) |
+| `-b` | Binary: read and write every file byte for byte (as `vim -b`) |
+| `-r` | Recovery: list the recovery data and exit; with files, recover the first (as `vim -r`) |
+| `--clean` | Start without reading the configuration file |
+| `--log-level LEVEL` | Log level: `error`, `warn`, `info`, `debug`, or `trace` |
+
+Files are opened in buffers; the first is shown. These ex commands work so far: `:w`, `:w!`,
+`:w {file}`, `:wq`, `:x`, `:e`, `:e!`, `:e {file}`, `:recover`, `:q`, `:q!`, and `:qa`, plus
+`ZZ` and `ZQ`.
+
+### Saving and changes made by others
+
+A file is written to a temporary file in its directory, synced, and renamed over the original,
+which keeps its permissions; if anything fails, the original is left as it was. Files with
+several hard links, or in a directory vied may not write to, are written in place after a
+backup copy is made; if that write fails, the original is restored from the backup. An in-place
+write opens the file once, without following a symbolic link, and stops if the path no longer
+names the file it examined.
+
+When another program changes an open file, vied notices when the terminal regains focus or when
+the file system reports the change. With `autoread` (on by default) an unchanged buffer is read
+again; otherwise vied asks whether to keep the buffer or load the file (Vim's W11 and W12).
+`:w` refuses to overwrite a file that changed since it was read; `:w!` writes anyway.
+
+### Crash recovery
+
+Every change to a buffer is appended to a journal as soon as it is made, and the journal is
+flushed to disk after one second without edits (`[files] journal_sync_ms` in the
+configuration file). If vied is killed, crashes, or loses its terminal, the next `vied FILE`
+finds the recovery data and asks whether to recover it, delete it, or open the file without
+recovering. The question says whether every edit was kept and warns if the file changed since.
+If another vied is editing the file, it offers to open it read-only, edit it anyway, or quit.
+`vied -r` lists the recovery data, and `vied -r FILE` or `:recover` recovers without asking.
+
+Recovery data lives in `$XDG_STATE_HOME/vied/recovery/`, never next to the file. Files in
+temporary and shared-memory directories (`/tmp`, `/var/tmp`, `$TMPDIR`, `/dev/shm`,
+`/run/user`, also when reached through a symbolic link) often hold secrets, so their recovery
+data stays in `$XDG_RUNTIME_DIR`, which is cleared on reboot; where there is no runtime
+directory (macOS), recovery is off for them. The list can be replaced with `[persist] skip`.
+A buffer's edits are journaled only once vied knows whether its file is on that list; a file
+whose environment cannot be reached counts as on it. Saving a file or discarding its changes
+removes its recovery data, and so does quitting normally. When edits cannot be protected (a
+full disk, for example), the status line shows `[unprotected]` and a warning repeats at most
+once a minute.
+
+Recovery directories and files must belong to the user; vied gives them modes 0700 and 0600
+again if they have others, and refuses data that belongs to someone else. Recovery data larger
+than four times `[files] max_file_size_mib` is reported instead of read.
+
+## Differences from Vim
+
+- `hidden` and `autoread` are on by default, as in Neovim.
+- A file whose first 8 KiB contain a NUL byte is opened with `binary` set, and a message says
+  so.
+- A buffer emptied by editing is written as an empty file. Vim writes a single line break when
+  the buffer still has one empty line (after `x` on a one-character file, for example), and an
+  empty file only after all lines were deleted.
+- `=` gives each line the indent of the line above the region, as `autoindent` would. Vim uses
+  C-indenting when `equalprg` and `indentexpr` are empty.
+- The undo message gives the age of a change in seconds. Vim shows the time of day for changes
+  older than 100 seconds.
+- There are no swap files. Recovery data is a snapshot plus a journal of edits, kept in the
+  state directory rather than next to the file, written from the first change rather than when
+  the file is opened, and only for buffers with a file name. Choosing "open without
+  recovering" keeps the data until the buffer's first change replaces it.
+- Text yanked or deleted in a file on the persistence skip list (see Crash recovery) is not
+  copied to the system clipboard by `clipboard=unnamed` or `unnamedplus`. It stays in the
+  unnamed register, which `p` then puts. Naming `"*` or `"+` still uses the clipboard.
+- A command that would make more than 256 MiB of text, such as `999999999p`, fails with
+  E1240 ("Resulting text too long") and changes nothing. Vim's limit for a put is about 2 GiB,
+  so `999999999p` of one character succeeds there.
+- Keys typed while a file is read wait until it has been read, as they do in Vim, which reads
+  the file before it takes another key. `CTRL-C` then drops the waiting keys but does not stop
+  the reading, and the buffer cannot be changed until its file has been read. In Vim, `CTRL-C`
+  stops the reading and keeps what was read.
+- `:wq` and `:wq!` do not quit if the text was changed while the file was being written (by
+  keys typed during a slow write); the change is kept and an error says why. Vim writes the
+  file before it takes another key.
+
+## Development
+
+Read [AGENTS.md](AGENTS.md) first: it describes the repository, the coding rules, and the
+checks every change must pass. The design is in [designs/](designs/).
+
+## License
+
+GNU Affero General Public License v3.0; see [LICENSE](LICENSE).

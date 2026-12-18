@@ -1,0 +1,10 @@
+---
+source: src/ui/render.rs
+expression: screen(&editor)
+---
+abc                 
+        x           
+~                   
+ /i.txt     2,1 All 
+-- INSERT --        
+cursor: 0,1

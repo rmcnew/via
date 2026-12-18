@@ -1,0 +1,19 @@
+---
+source: src/ui/render.rs
+expression: styled_screen(&editor)
+---
+hello world         
+second line         
+                    
+last                
+~                   
+ /v.txt   3,0-1 All 
+-- VISUAL --        
+cursor: 0,2
+......######........
+############........
+#...................
+....................
+....................
+####################
+....................

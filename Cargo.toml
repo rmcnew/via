@@ -10,16 +10,30 @@ repository = "https://github.com/rmcnew/vied"
 rust-version = "1.97.1"
 
 [dependencies]
+arboard = { version = "3.7.0", default-features = false }
+# Content hashes in file fingerprints (design D37) and recovery data (plan M1.12).
+blake3 = "1.8.9"
 bytes = "1.12.2"
 clap = { version = "4", features = ["derive"] }
 # `override_debug` compiles contracts out of every release build, so a contract violation
 # never panics outside debug and test builds (AGENTS.md §7.1, design D34).
 contracts = { version = "0.6.11", features = ["override_debug"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
+# UTF-16 and the encodings of `:e ++enc` (design §5.6).
+encoding_rs = "0.8.44"
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
+# Watching open local files for changes made by others (design §5.6).
+notify = "9.0.0"
 ratatui = "0.30.2"
-ropey = "1.6.1"
+# Without the default `unicode_lines` and `cr_lines` features, LF is the only line break, as
+# design D32 requires; CR, VT, FF, NEL, U+2028, and U+2029 are ordinary characters.
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
+# Safe wrapper for access(2), to tell whether the user may write a file (Vim's 'readonly'),
+# and geteuid(2), to check that recovery data belongs to the user. Already in the tree through
+# crossterm; this adds only the `fs` and `process` features.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "system"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 slotmap = "1.1.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "process", "io-util"] }
@@ -32,6 +46,8 @@ unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 
 [dev-dependencies]
+# Benchmarks (plan M1.13, B2); `benches/` only.
+divan = { version = "0.1.21", default-features = false }
 insta = "1.49.0"
 # Paused time in async tests (AGENTS.md §13).
 tokio = { version = "1.54.2", features = ["test-util"] }
@@ -49,5 +65,13 @@ name = "env_conformance"
 required-features = ["test-util"]
 
 [[test]]
+name = "file_changes"
+required-features = ["test-util"]
+
+[[test]]
 name = "pty"
 required-features = ["test-util"]
+
+[[bench]]
+name = "baseline"
+harness = false

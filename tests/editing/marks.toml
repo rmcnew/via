@@ -1,0 +1,129 @@
+# Marks and jumps (plan M1.10; :help mark-motions, :help jump-motions).
+
+[[case]]
+name = "m_and_backtick_go_to_a_mark"
+help = "`a"
+before = "ab|c\ndef"
+keys = "majl`a"
+after = "ab|c\ndef"
+
+[[case]]
+name = "quote_mark_goes_to_the_first_non_blank"
+help = "'a"
+before = "  ab|c\ndef"
+keys = "maj'a"
+after = "  |abc\ndef"
+
+[[case]]
+name = "d_quote_mark_deletes_lines"
+help = "'a"
+before = "a\n|b\nc\nd"
+keys = "majjd'a"
+after = "|a"
+
+[[case]]
+name = "d_backtick_mark_is_exclusive"
+help = "`a"
+before = "a|bcdef"
+keys = "ma$d`a"
+after = "a|f"
+
+[[case]]
+name = "y_backtick_mark_moves_to_the_start"
+help = "`a"
+before = "a|bcdef"
+keys = "ma$y`a"
+after = "a|bcdef"
+registers = { '"' = "bcde" }
+
+[[case]]
+name = "marks_follow_inserted_lines"
+help = "mark-motions"
+before = "a\n|b"
+keys = "mbggOx<Esc>`b"
+after = "x\na\n|b"
+
+[[case]]
+name = "a_deleted_line_removes_its_mark"
+help = "mark-motions"
+before = "a\n|b\nc"
+keys = "mbddgg`b"
+after = "|a\nc"
+
+[[case]]
+name = "quote_quote_returns_from_a_jump"
+help = "''"
+before = "a\n  |b\nc\nd"
+keys = "G''"
+after = "a\n  |b\nc\nd"
+
+[[case]]
+name = "backtick_backtick_returns_to_the_exact_position"
+help = "``"
+before = "a\n b|c\nd"
+keys = "G``"
+after = "a\n b|c\nd"
+
+[[case]]
+name = "backtick_backtick_twice_goes_back_again"
+help = "``"
+before = "|a\nb\nc"
+keys = "G````"
+after = "a\nb\n|c"
+
+[[case]]
+name = "ctrl_o_and_ctrl_i_walk_the_jump_list"
+help = "CTRL-O"
+before = "|1\n2\n3\n4\n5"
+keys = "3G5G<C-o><C-o><Tab>"
+after = "1\n2\n|3\n4\n5"
+
+[[case]]
+name = "change_marks_after_a_put"
+help = "'["
+before = "|a\nb"
+keys = "yyjp`[jmx`]"
+after = "a\nb\n|a"
+
+[[case]]
+name = "backtick_dot_goes_to_the_last_change"
+help = "`."
+before = "|abc\ndef"
+keys = "jlxgg`."
+after = "abc\nd|f"
+
+[[case]]
+name = "backtick_caret_goes_to_where_insert_stopped"
+help = "`^"
+before = "|abc\ndef"
+keys = "Ax<Esc>j0`^"
+after = "abc|x\ndef"
+
+[[case]]
+name = "g_semicolon_walks_the_change_list"
+help = "g;"
+before = "|a\nb\nc"
+keys = "xjjxggg;g;"
+after = "|\nb\n\n"
+
+[[case]]
+name = "visual_marks_are_set"
+help = "'<"
+before = "a|bcdef"
+keys = "vll<Esc>0`>"
+after = "abc|def"
+
+[[case]]
+name = "unset_mark_fails"
+help = "E20"
+before = "a|bc"
+keys = "`z"
+after = "a|bc"
+message = "E20: Mark not set"
+
+[[case]]
+name = "uppercase_marks_work_in_the_buffer"
+help = "file-marks"
+before = "ab|c\ndef"
+keys = "mAj`A"
+after = "ab|c\ndef"

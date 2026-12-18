@@ -1,0 +1,142 @@
+# Dot repeat (plan M1.9; :help .).
+
+[[case]]
+name = "dot_repeats_a_delete"
+help = "."
+before = "|a b c d"
+keys = "dw.."
+after = "|d"
+
+[[case]]
+name = "dot_with_a_count_replaces_the_count"
+help = "."
+before = "|a b c d e f"
+keys = "2dw3."
+after = "|f"
+
+[[case]]
+name = "dot_repeats_an_insert"
+help = "."
+before = "|x\ny"
+keys = "Aab<Esc>j."
+after = "xab\nya|b"
+
+[[case]]
+name = "dot_repeats_a_counted_insert"
+help = "."
+before = "|x\ny"
+keys = "3a-<Esc>j."
+after = "x---\ny--|-"
+
+[[case]]
+name = "dot_repeats_o"
+help = "."
+before = "|a"
+keys = "ob<Esc>."
+after = "a\nb\n|b"
+
+[[case]]
+name = "dot_repeats_cw"
+help = "."
+before = "|foo foo"
+keys = "cwbar<Esc>w."
+after = "bar ba|r"
+
+[[case]]
+name = "dot_repeats_ciw_with_ctrl_w_in_the_insert"
+help = "."
+before = "|ab cd"
+keys = "ciwxy<C-w>z<Esc>w."
+after = "z |z"
+
+[[case]]
+name = "dot_repeats_r"
+help = "."
+before = "|abcd"
+keys = "2rxl."
+after = "xxx|x"
+
+[[case]]
+name = "dot_repeats_x_with_its_count"
+help = "."
+before = "|abcdef"
+keys = "2x."
+after = "|ef"
+
+[[case]]
+name = "dot_repeats_a_put"
+help = "."
+before = "|ab"
+keys = "ylp."
+after = "aa|ab"
+
+[[case]]
+name = "dot_repeats_tilde"
+help = "."
+before = "|abcd"
+keys = "2~."
+after = "ABC|D"
+
+[[case]]
+name = "dot_repeats_a_join"
+help = "."
+before = "|a\nb\nc"
+keys = "J."
+after = "a b| c"
+
+[[case]]
+name = "dot_repeats_shift"
+help = "."
+options = "sw=2 et"
+before = "|a"
+keys = ">>."
+after = "    |a"
+
+[[case]]
+name = "dot_repeats_a_visual_delete_on_the_same_size"
+help = "visual-repeat"
+before = "|abcdefgh"
+keys = "vld."
+after = "|efgh"
+
+[[case]]
+name = "dot_repeats_a_linewise_visual_delete"
+help = "visual-repeat"
+before = "|a\nb\nc\nd\ne"
+keys = "Vjd."
+after = "|e"
+
+[[case]]
+name = "dot_repeats_a_block_insert"
+help = "visual-repeat"
+before = "|ab\ncd\nef\ngh"
+keys = "<C-v>jIx<Esc>jj."
+after = "xab\nxcd\n|xef\nxgh"
+
+[[case]]
+name = "dot_repeats_ctrl_a"
+help = "."
+before = "|x 1"
+keys = "5<C-a>."
+after = "x 1|1"
+
+[[case]]
+name = "dot_does_not_repeat_yanks_or_motions"
+help = "."
+before = "|a b c"
+keys = "xwyw."
+after = " | c"
+
+[[case]]
+name = "dot_repeats_a_replace_mode_insert"
+help = "."
+before = "|abcdef"
+keys = "Rxy<Esc>ll."
+after = "xycx|yf"
+
+[[case]]
+name = "dot_repeats_s"
+help = "."
+before = "|abcd"
+keys = "sx<Esc>l."
+after = "x|xcd"

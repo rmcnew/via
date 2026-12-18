@@ -1,0 +1,359 @@
+# Visual mode (plan M1.8; :help visual.txt).
+
+[[case]]
+name = "v_d_deletes_the_selection"
+help = "v_d"
+before = "a|bcde"
+keys = "vlld"
+after = "a|e"
+registers = { '"' = { text = "bcd", type = "v" } }
+
+[[case]]
+name = "v_d_across_lines"
+help = "v_d"
+before = "a|bc\ndef"
+keys = "vjd"
+after = "a|f"
+
+[[case]]
+name = "v_dollar_d_takes_the_line_break"
+help = "v_$"
+before = "a|bc\ndef"
+keys = "v$d"
+after = "a|def"
+
+[[case]]
+name = "v_on_an_empty_line_deletes_the_line_break"
+help = "v_d"
+before = "a\n|\nb"
+keys = "vd"
+after = "a\n|b"
+
+[[case]]
+name = "v_dollar_on_the_last_line"
+help = "v_$"
+before = "a\nb|cd"
+keys = "v$d"
+after = "a\n|b"
+
+[[case]]
+name = "v_across_blank_lines_stays_characterwise"
+help = "v_d"
+before = "a\n|  \n  \nb"
+keys = "vjld"
+after = "a\n|\nb"
+
+[[case]]
+name = "big_v_d_deletes_lines"
+help = "V"
+before = "a\n|b\nc\nd"
+keys = "Vjd"
+after = "a\n|d"
+registers = { '"' = { text = "b\nc\n", type = "V" } }
+
+[[case]]
+name = "v_y_moves_to_the_start"
+help = "v_y"
+before = "abc|def"
+keys = "vhhy"
+after = "a|bcdef"
+registers = { "0" = "bcd" }
+
+[[case]]
+name = "big_v_y_keeps_the_line_and_goes_to_the_start"
+help = "v_y"
+before = "a\nb|cd\nef"
+keys = "Vky"
+after = "|a\nbcd\nef"
+
+[[case]]
+name = "v_c_changes_the_selection"
+help = "v_c"
+before = "|abcd"
+keys = "vlcX<Esc>"
+after = "|Xcd"
+
+[[case]]
+name = "big_v_c_changes_lines"
+help = "v_c"
+before = "  |a\nb\nc"
+keys = "VjcX<Esc>"
+after = "  |X\nc"
+
+[[case]]
+name = "v_o_moves_to_the_other_end"
+help = "v_o"
+before = "a|bcde"
+keys = "vllohd"
+after = "|e"
+
+[[case]]
+name = "v_count_with_motion"
+help = "v"
+before = "|abcdef"
+keys = "v3ld"
+after = "|ef"
+
+[[case]]
+name = "v_iw_extends_by_words"
+help = "v_iw"
+before = "|one two three"
+keys = "viwiwiwd"
+after = "| three"
+
+[[case]]
+name = "v_ip_selects_a_paragraph"
+help = "v_ip"
+before = "a\n|b\n\nc"
+keys = "vipd"
+after = "|\nc"
+
+[[case]]
+name = "v_tilde_toggles_case"
+help = "v_~"
+before = "|abC"
+keys = "vl~"
+after = "|ABC"
+
+[[case]]
+name = "v_u_and_big_u"
+help = "v_u"
+before = "|ABcd"
+keys = "vlu$vhU"
+after = "ab|CD"
+
+[[case]]
+name = "v_r_replaces_every_character"
+help = "v_r"
+before = "|abc\nde"
+keys = "vjrx"
+after = "|xxx\nxe"
+
+[[case]]
+name = "v_greater_shifts_lines"
+help = "v_>"
+options = "sw=2"
+before = "|a\nb\nc"
+keys = "vj>"
+after = "  |a\n  b\nc"
+
+[[case]]
+name = "v_count_greater_shifts_several_times"
+help = "v_>"
+options = "sw=2 et"
+before = "|a"
+keys = "V3>"
+after = "      |a"
+
+[[case]]
+name = "v_big_j_joins_the_lines"
+help = "v_J"
+before = "|a\nb\nc"
+keys = "VjjJ"
+after = "a b| c"
+
+[[case]]
+name = "v_big_j_on_one_line_joins_two"
+help = "v_J"
+before = "|a\nb\nc"
+keys = "VJ"
+after = "a| b\nc"
+
+[[case]]
+name = "v_p_replaces_the_selection"
+help = "v_p"
+before = "|foo bar"
+keys = "yiwwviwp"
+after = "foo fo|o"
+registers = { '"' = "bar" }
+
+[[case]]
+name = "v_big_p_keeps_the_register"
+help = "v_P"
+before = "|foo bar"
+keys = "yiwwviwP"
+after = "foo fo|o"
+registers = { '"' = "foo" }
+
+[[case]]
+name = "v_p_with_lines_into_a_characterwise_selection"
+help = "v_p"
+before = "|x\nab cd"
+keys = "yyjwviwp"
+after = "x\nab \n|x\n\n"
+
+[[case]]
+name = "big_v_p_with_characters_replaces_the_lines"
+help = "v_p"
+before = "|xy\nab\ncd"
+keys = "yiwjVp"
+after = "xy\n|xy\ncd"
+
+[[case]]
+name = "gv_reselects_the_last_selection"
+help = "gv"
+before = "|abcdef"
+keys = "vl<Esc>$gvd"
+after = "|cdef"
+
+[[case]]
+name = "v_switches_kind"
+help = "v_V"
+before = "a|b\ncd"
+keys = "vjVd"
+after = "|"
+
+[[case]]
+name = "v_esc_leaves_the_text"
+help = "v_<Esc>"
+before = "|abc"
+keys = "vl<Esc>"
+after = "a|bc"
+
+# Blockwise (:help blockwise-operators).
+
+[[case]]
+name = "ctrl_v_d_deletes_a_block"
+help = "v_b_d"
+before = "a|bcd\nefgh\nijkl"
+keys = "<C-v>jld"
+after = "a|d\neh\nijkl"
+registers = { '"' = { text = "bc\nfg", type = "b2" } }
+
+[[case]]
+name = "ctrl_v_dollar_d_deletes_to_the_ends"
+help = "v_b_$"
+before = "a|bcd\nef\nghijk"
+keys = "<C-v>jj$d"
+after = "|a\ne\ng"
+
+[[case]]
+name = "ctrl_v_d_with_a_short_line"
+help = "v_b_d"
+before = "ab|cd\na\nabcd"
+keys = "<C-v>jjd"
+after = "ab|d\na\nabd"
+
+[[case]]
+name = "ctrl_v_onto_a_tab_covers_all_of_it"
+help = "v_b_d"
+before = "abc|def\n\txyz"
+keys = "<C-v>jd"
+after = "|\nxyz"
+registers = { '"' = { text = "abcdef\n\t", type = "b8" } }
+
+[[case]]
+name = "ctrl_v_d_through_a_tab_splits_it"
+help = "v_b_d"
+before = "abcd|e\n\tx\nabcde"
+keys = "<C-v>jjd"
+after = "abc|d\n       x\nabcd"
+registers = { '"' = { text = "e\n \ne", type = "b1" } }
+
+[[case]]
+name = "ctrl_v_big_i_inserts_on_every_line"
+help = "v_b_I"
+before = "|ab\ncd\nef"
+keys = "<C-v>jjIx<Esc>"
+after = "|xab\nxcd\nxef"
+
+[[case]]
+name = "ctrl_v_big_i_skips_short_lines"
+help = "v_b_I"
+before = "ab|c\na\nabc"
+keys = "<C-v>jjIx<Esc>"
+after = "ab|xc\na\nabxc"
+
+[[case]]
+name = "ctrl_v_big_a_appends_and_pads_short_lines"
+help = "v_b_A"
+before = "|abc\na\nabc"
+keys = "<C-v>jjlAx<Esc>"
+after = "|abxc\na x\nabxc"
+
+[[case]]
+name = "ctrl_v_dollar_big_a_appends_to_every_line_end"
+help = "v_b_A"
+before = "|abc\na\nab"
+keys = "<C-v>jj$Ax<Esc>"
+after = "|abcx\nax\nabx"
+
+[[case]]
+name = "ctrl_v_c_changes_every_line"
+help = "v_b_c"
+before = "a|bcd\nefgh"
+keys = "<C-v>jlcX<Esc>"
+after = "a|Xd\neXh"
+
+[[case]]
+name = "ctrl_v_r_replaces_the_block"
+help = "v_b_r"
+before = "a|bcd\nefgh"
+keys = "<C-v>jlrx"
+after = "a|xxd\nexxh"
+
+[[case]]
+name = "ctrl_v_tilde_toggles_the_block"
+help = "v_b_~"
+before = "|abc\ndef"
+keys = "<C-v>jl~"
+after = "|ABc\nDEf"
+
+[[case]]
+name = "ctrl_v_greater_shifts_from_the_block_column"
+help = "v_b_>"
+options = "sw=2 et"
+before = "a|bc\ndef"
+keys = "<C-v>j>"
+after = "a|  bc\nd  ef"
+
+[[case]]
+name = "ctrl_v_y_and_p_put_the_block"
+help = "v_b_y"
+before = "|ab\ncd"
+keys = "<C-v>jly$p"
+after = "ab|ab\ncdcd"
+
+[[case]]
+name = "ctrl_v_o_and_big_o"
+help = "v_b_O"
+before = "a|bcd\nefgh"
+keys = "<C-v>jlOd"
+after = "a|d\neh"
+
+[[case]]
+name = "ctrl_v_with_wide_characters"
+help = "v_b_d"
+before = "|日本\nabcd"
+keys = "<C-v>jld"
+after = "|本\ncd"
+
+[[case]]
+name = "ctrl_v_c_with_longer_text_leaves_the_cursor_on_it"
+help = "v_b_c"
+before = "a|bcd\nefgh"
+keys = "<C-v>jlcXYZ<Esc>"
+after = "aXY|Zd\neXYZh"
+
+[[case]]
+name = "ctrl_v_big_a_in_the_middle_of_a_line"
+help = "v_b_A"
+before = "a|bcd\nefgh"
+keys = "<C-v>jAXY<Esc>"
+after = "a|bXYcd\nefXYgh"
+
+[[case]]
+name = "ctrl_v_single_line_delete_goes_to_the_small_delete_register"
+help = "quote_-"
+before = "a|bcd"
+keys = "<C-v>ld"
+after = "a|d"
+registers = { "-" = "bc", "1" = "" }
+
+[[case]]
+name = "ctrl_v_multi_line_delete_goes_to_register_one"
+help = "quote1"
+before = "a|bcd\nefgh"
+keys = "<C-v>jd"
+after = "a|cd\negh"
+registers = { "1" = { text = "b\nf", type = "b1" } }

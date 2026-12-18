@@ -1,0 +1,618 @@
+//! Writing local files safely (design §5.6, AGENTS §11, plan M1.11).
+//!
+//! The usual path writes a temporary file next to the target, syncs it, copies the original's
+//! permissions and owner, renames it over the target, and syncs the directory (G14), so that
+//! a crash or a full disk leaves either the old or the new file. A file with more than one
+//! hard link, or in a directory that cannot be written, is written in place after a copy of
+//! the original is made; a failed in-place write restores the original from that copy. An
+//! in-place write opens the target once, without following a symbolic link, checks that it is
+//! the file examined before, and does everything else through that handle, so that a path
+//! swapped meanwhile is never written. Guards undo a half-finished write when the future is
+//! dropped (cancellation), at once, because work handed to the runtime then may never run.
+
+use std::fs::Permissions;
+use std::io::{self, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use futures::StreamExt;
+use tokio::io::AsyncWriteExt;
+
+use super::{
+    ByteStream, EnvError, EnvErrorKind, EnvOp, EnvPath, FileStat, MAX_SYMLINKS, WriteMethod,
+    WriteOptions, WriteReport,
+};
+
+/// Makes temporary and backup names unique within the process.
+static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+fn unique_suffix() -> String {
+    let n = UNIQUE.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{n}", std::process::id())
+}
+
+/// The longest file name that Linux and macOS file systems allow, in bytes (`NAME_MAX`).
+const NAME_MAX: usize = 255;
+
+/// Builds `{prefix}{name}{suffix}`, shortening `name` at a character boundary so that the
+/// result fits in [`NAME_MAX`] bytes: temporary and backup names stay valid for a target whose
+/// own name is as long as allowed.
+fn fitted_name(prefix: &str, name: &str, suffix: &str) -> String {
+    let room = NAME_MAX.saturating_sub(prefix.len().saturating_add(suffix.len()));
+    let mut end = name.len().min(room);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{prefix}{}{suffix}", name.get(..end).unwrap_or_default())
+}
+
+/// Runs blocking file-system work off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|join| Err(io::Error::other(join.to_string())))
+}
+
+/// Why the links from a path could not be followed.
+#[derive(Debug)]
+enum ResolveError {
+    /// The chain of links is a loop or longer than [`MAX_SYMLINKS`].
+    Loop,
+    /// A link or a directory on the way could not be read.
+    Io(io::Error),
+}
+
+impl ResolveError {
+    fn into_env_error(self, path: &EnvPath) -> EnvError {
+        match self {
+            ResolveError::Loop => EnvError::new(
+                EnvOp::Write,
+                Some(path),
+                EnvErrorKind::SymlinkLoop,
+                "too many levels of symbolic links",
+            ),
+            ResolveError::Io(error) => EnvError::io(EnvOp::Write, Some(path), error),
+        }
+    }
+}
+
+/// Follows symbolic links from `path` to the file they name, which need not exist.
+async fn resolve_links(path: &Path) -> Result<PathBuf, ResolveError> {
+    let mut current = path.to_path_buf();
+    for _ in 0..=MAX_SYMLINKS {
+        match tokio::fs::symlink_metadata(&current).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = tokio::fs::read_link(&current)
+                    .await
+                    .map_err(ResolveError::Io)?;
+                current = match current.parent() {
+                    Some(dir) if target.is_relative() => dir.join(target),
+                    _ => target,
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(e) => return Err(ResolveError::Io(e)),
+        }
+    }
+    Err(ResolveError::Loop)
+}
+
+/// Removes a temporary file if the write does not finish, including on cancellation.
+struct TempGuard(Option<PathBuf>);
+
+impl TempGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            // At once: work spawned while the runtime shuts down may never run.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Restores the original from the backup through the target's open handle if an in-place
+/// write does not finish.
+struct InPlaceGuard(Option<(std::fs::File, PathBuf)>);
+
+impl InPlaceGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for InPlaceGuard {
+    fn drop(&mut self) {
+        if let Some((target, backup)) = self.0.take() {
+            // At once, although it blocks: work spawned while the runtime shuts down may
+            // never run, and the user's file must not be left half written.
+            if let Err(error) = restore(&backup, &target) {
+                tracing::error!(
+                    backup = %backup.display(),
+                    %error,
+                    "could not restore a file after a cancelled write"
+                );
+            }
+        }
+    }
+}
+
+/// Copies `backup` over the open target in place and syncs it.
+fn restore(backup: &Path, target: &std::fs::File) -> io::Result<()> {
+    let mut from = std::fs::File::open(backup)?;
+    let mut to = target;
+    to.set_len(0)?;
+    to.seek(SeekFrom::Start(0))?;
+    io::copy(&mut from, &mut to)?;
+    to.sync_all()
+}
+
+/// Opens the target of an in-place write for reading and writing, without following a
+/// symbolic link, and checks that it is still the regular file `expected` describes.
+fn open_target(path: &Path, expected: &std::fs::Metadata) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    // Non-blocking, so that a FIFO swapped in cannot stall the open.
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let file = std::fs::File::from(fd);
+    let opened = file.metadata()?;
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (expected.dev(), expected.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the file was replaced while it was being written",
+        ));
+    }
+    Ok(file)
+}
+
+fn stat_of(meta: &std::fs::Metadata, writable: bool) -> FileStat {
+    let mode = meta.permissions().mode();
+    FileStat {
+        kind: super::local::kind_of(meta.file_type()),
+        size: meta.len(),
+        modified: meta.modified().ok(),
+        mode,
+        read_only: super::local::is_read_only(mode, writable),
+    }
+}
+
+/// Writes every chunk of `data` to `file`, returning the number of bytes written.
+async fn write_chunks(
+    file: &mut tokio::fs::File,
+    mut data: ByteStream,
+    path: &EnvPath,
+) -> Result<u64, EnvError> {
+    let mut bytes = 0u64;
+    while let Some(chunk) = data.next().await {
+        let chunk = chunk?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| EnvError::io(EnvOp::Write, Some(path), e))?;
+        bytes = bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+    }
+    file.flush()
+        .await
+        .map_err(|e| EnvError::io(EnvOp::Write, Some(path), e))?;
+    Ok(bytes)
+}
+
+/// Writes `path` from `data` as [`super::Environment::write_stream`] describes.
+pub(super) async fn write(
+    path: &EnvPath,
+    data: ByteStream,
+    options: &WriteOptions,
+) -> Result<WriteReport, EnvError> {
+    let io_err = |p: &EnvPath| {
+        let p = p.clone();
+        move |e: io::Error| EnvError::io(EnvOp::Write, Some(&p), e)
+    };
+    let target_local = resolve_links(&path.to_local())
+        .await
+        .map_err(|error| error.into_env_error(path))?;
+    let target = EnvPath::from_local(&target_local).map_err(|e| {
+        EnvError::new(
+            EnvOp::Write,
+            Some(path),
+            EnvErrorKind::InvalidInput,
+            &e.to_string(),
+        )
+    })?;
+    let existing = match tokio::fs::metadata(&target_local).await {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_err(&target)(e)),
+    };
+    if let Some(meta) = &existing
+        && !meta.is_file()
+    {
+        let kind = if meta.is_dir() {
+            io::ErrorKind::IsADirectory
+        } else {
+            io::ErrorKind::InvalidInput
+        };
+        return Err(io_err(&target)(io::Error::from(kind)));
+    }
+    let dir = target_local
+        .parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let dir_for_access = dir.clone();
+    let dir_writable = blocking(move || {
+        Ok(rustix::fs::access(&dir_for_access, rustix::fs::Access::WRITE_OK).is_ok())
+    })
+    .await
+    .unwrap_or(false);
+    let in_place = existing
+        .as_ref()
+        .filter(|meta| meta.nlink() > 1 || !dir_writable);
+    let (method, bytes) = if let Some(meta) = in_place {
+        let bytes = write_in_place(&target, &target_local, meta, data, options).await?;
+        (WriteMethod::InPlace, bytes)
+    } else {
+        let bytes = replace(&target, &target_local, &dir, data, existing.as_ref()).await?;
+        (WriteMethod::Replaced, bytes)
+    };
+    let written = tokio::fs::metadata(&target_local)
+        .await
+        .map_err(io_err(&target))?;
+    let check = target_local.clone();
+    let writable =
+        blocking(move || Ok(rustix::fs::access(&check, rustix::fs::Access::WRITE_OK).is_ok()))
+            .await
+            .unwrap_or(false);
+    Ok(WriteReport {
+        target,
+        method,
+        created: existing.is_none(),
+        bytes,
+        stat: stat_of(&written, writable),
+    })
+}
+
+/// Writes a temporary file and renames it over the target.
+async fn replace(
+    target: &EnvPath,
+    target_local: &Path,
+    dir: &Path,
+    data: ByteStream,
+    existing: Option<&std::fs::Metadata>,
+) -> Result<u64, EnvError> {
+    let io_err = |e: io::Error| EnvError::io(EnvOp::Write, Some(target), e);
+    let name = target_local
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dir.join(fitted_name(
+        ".",
+        &name,
+        &format!(".vied-{}.tmp", unique_suffix()),
+    ));
+    // A new file gets the usual 0666 less the umask; an existing file's mode is copied after
+    // the data is written, so the temporary file starts private.
+    let mode = if existing.is_some() { 0o600 } else { 0o666 };
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&temp)
+        .await
+        .map_err(io_err)?;
+    let mut guard = TempGuard(Some(temp.clone()));
+    let result = async {
+        let bytes = write_chunks(&mut file, data, target).await?;
+        let std_file = file.into_std().await;
+        let original = existing.map(|m| (m.uid(), m.gid(), m.permissions().mode() & 0o7777));
+        blocking(move || {
+            std_file.sync_all()?;
+            if let Some((uid, gid, mode)) = original {
+                // Only root may give a file away; for others this fails, as expected.
+                let _ = std::os::unix::fs::fchown(&std_file, Some(uid), Some(gid));
+                std_file.set_permissions(Permissions::from_mode(mode))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io_err)?;
+        tokio::fs::rename(&temp, target_local)
+            .await
+            .map_err(io_err)?;
+        Ok::<u64, EnvError>(bytes)
+    }
+    .await;
+    match result {
+        Ok(bytes) => {
+            guard.disarm();
+            let dir = dir.to_path_buf();
+            blocking(move || std::fs::File::open(dir)?.sync_all())
+                .await
+                .map_err(io_err)?;
+            Ok(bytes)
+        }
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            guard.disarm();
+            Err(error)
+        }
+    }
+}
+
+/// Copies the original to the backup directory, then overwrites the target in place. The
+/// target is opened once and checked to be the file `existing` describes; the copy, the write,
+/// and a restore all go through that handle.
+async fn write_in_place(
+    target: &EnvPath,
+    target_local: &Path,
+    existing: &std::fs::Metadata,
+    data: ByteStream,
+    options: &WriteOptions,
+) -> Result<u64, EnvError> {
+    let io_err = |e: io::Error| EnvError::io(EnvOp::Write, Some(target), e);
+    let Some(backup_dir) = &options.backup_dir else {
+        return Err(EnvError::new(
+            EnvOp::Write,
+            Some(target),
+            EnvErrorKind::PermissionDenied,
+            "it must be written in place and there is no backup directory",
+        ));
+    };
+    let name = target_local
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let backup_local =
+        backup_dir
+            .to_local()
+            .join(fitted_name("", &name, &format!(".{}.bak", unique_suffix())));
+    let backup = EnvPath::from_local(&backup_local).map_err(|e| {
+        EnvError::new(
+            EnvOp::Write,
+            Some(target),
+            EnvErrorKind::InvalidInput,
+            &e.to_string(),
+        )
+    })?;
+    let (path, expected) = (target_local.to_path_buf(), existing.clone());
+    let file = blocking(move || open_target(&path, &expected))
+        .await
+        .map_err(io_err)?;
+    let (source, to) = (file.try_clone().map_err(io_err)?, backup_local.clone());
+    let copied = blocking(move || {
+        let mut source = &source;
+        source.seek(SeekFrom::Start(0))?;
+        let mut copy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&to)?;
+        let result = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
+        if result.is_err() {
+            let _ = std::fs::remove_file(&to);
+        }
+        result
+    })
+    .await;
+    copied.map_err(|e| EnvError::io(EnvOp::Write, Some(&backup), e))?;
+
+    let mut guard = InPlaceGuard(Some((
+        file.try_clone().map_err(io_err)?,
+        backup_local.clone(),
+    )));
+    let result = async {
+        let writer = file.try_clone().map_err(io_err)?;
+        let writer = blocking(move || {
+            let mut writer = writer;
+            writer.set_len(0)?;
+            writer.seek(SeekFrom::Start(0))?;
+            Ok(writer)
+        })
+        .await
+        .map_err(io_err)?;
+        let mut writer = tokio::fs::File::from_std(writer);
+        let bytes = write_chunks(&mut writer, data, target).await?;
+        writer.sync_all().await.map_err(io_err)?;
+        Ok::<u64, EnvError>(bytes)
+    }
+    .await;
+    guard.disarm();
+    match result {
+        Ok(bytes) => {
+            let _ = tokio::fs::remove_file(&backup_local).await;
+            Ok(bytes)
+        }
+        Err(error) => {
+            let from = backup_local.clone();
+            if let Err(restore_error) = blocking(move || restore(&from, &file)).await {
+                tracing::error!(%restore_error, "could not restore a file after a failed write");
+            }
+            Err(error.with_backup(backup))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use futures::stream;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn stream_of(parts: Vec<Result<&'static str, ()>>) -> ByteStream {
+        stream::iter(parts.into_iter().map(|part| {
+            part.map(Bytes::from_static_str).map_err(|()| {
+                EnvError::new(EnvOp::Write, None, EnvErrorKind::Other, "the data failed")
+            })
+        }))
+        .boxed()
+    }
+
+    trait FromStaticStr {
+        fn from_static_str(text: &'static str) -> Self;
+    }
+
+    impl FromStaticStr for Bytes {
+        fn from_static_str(text: &'static str) -> Self {
+            Bytes::from_static(text.as_bytes())
+        }
+    }
+
+    fn env_path(path: &Path) -> Result<EnvPath, Box<dyn std::error::Error>> {
+        Ok(EnvPath::from_local(path)?)
+    }
+
+    fn options(backups: &Path) -> Result<WriteOptions, Box<dyn std::error::Error>> {
+        Ok(WriteOptions {
+            backup_dir: Some(env_path(backups)?),
+        })
+    }
+
+    #[test]
+    fn fitted_names_stay_within_name_max_at_a_character_boundary() {
+        let long = "é".repeat(200);
+        let name = fitted_name(".", &long, ".vied-123.4.tmp");
+        assert!(name.len() <= NAME_MAX, "{}", name.len());
+        assert!(name.starts_with(".é") && name.ends_with(".vied-123.4.tmp"));
+        assert_eq!(fitted_name("", "short", ".bak"), "short.bak");
+    }
+
+    #[tokio::test]
+    async fn files_with_the_longest_names_are_written_both_ways() -> TestResult {
+        // Regression: the temporary and backup names were longer than NAME_MAX.
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let backups = root.join("backups");
+        std::fs::create_dir(&backups)?;
+        let file = root.join("x".repeat(NAME_MAX));
+        std::fs::write(&file, "old")?;
+        let report = write(
+            &env_path(&file)?,
+            stream_of(vec![Ok("new")]),
+            &options(&backups)?,
+        )
+        .await?;
+        assert_eq!(report.method, WriteMethod::Replaced);
+        assert_eq!(std::fs::read_to_string(&file)?, "new");
+        // A second hard link makes the write go in place, through a backup.
+        std::fs::hard_link(&file, root.join("link"))?;
+        let report = write(
+            &env_path(&file)?,
+            stream_of(vec![Ok("newer")]),
+            &options(&backups)?,
+        )
+        .await?;
+        assert_eq!(report.method, WriteMethod::InPlace);
+        assert_eq!(std::fs::read_to_string(root.join("link"))?, "newer");
+        assert_eq!(
+            std::fs::read_dir(&backups)?.count(),
+            0,
+            "the backup is removed"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_in_place_write_restores_the_original() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let backups = root.join("backups");
+        std::fs::create_dir(&backups)?;
+        let file = root.join("shared.txt");
+        std::fs::write(&file, "original")?;
+        std::fs::hard_link(&file, root.join("other-name"))?;
+        let error = write(
+            &env_path(&file)?,
+            stream_of(vec![Ok("half"), Err(())]),
+            &options(&backups)?,
+        )
+        .await
+        .expect_err("the data failed");
+        assert!(error.backup().is_some());
+        assert_eq!(std::fs::read_to_string(&file)?, "original");
+        assert_eq!(
+            std::fs::read_to_string(root.join("other-name"))?,
+            "original"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_in_place_target_swapped_meanwhile_is_not_opened() -> TestResult {
+        // Regression: the target was opened again by path for the copy and the write, so a
+        // symbolic link swapped in meanwhile was followed.
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let file = root.join("target.txt");
+        std::fs::write(&file, "mine")?;
+        // A second link, as for an in-place write; it also keeps the inode from being reused.
+        std::fs::hard_link(&file, root.join("second-link"))?;
+        let examined = std::fs::metadata(&file)?;
+        assert!(open_target(&file, &examined).is_ok());
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, "keep")?;
+        std::fs::remove_file(&file)?;
+        std::os::unix::fs::symlink(&victim, &file)?;
+        assert!(
+            open_target(&file, &examined).is_err(),
+            "a link is not followed"
+        );
+        std::fs::remove_file(&file)?;
+        std::fs::write(&file, "another file")?;
+        let error = open_target(&file, &examined).expect_err("another file");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&victim)?, "keep");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_loop_of_links_is_reported_as_one() -> TestResult {
+        // Regression: any error of kind Other was reported as a loop of links.
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::os::unix::fs::symlink(root.join("b"), root.join("a"))?;
+        std::os::unix::fs::symlink(root.join("a"), root.join("b"))?;
+        let error = write(
+            &env_path(&root.join("a"))?,
+            stream_of(vec![Ok("x")]),
+            &WriteOptions::default(),
+        )
+        .await
+        .expect_err("a loop");
+        assert_eq!(error.kind(), EnvErrorKind::SymlinkLoop);
+        let path = env_path(&root.join("a"))?;
+        let other = ResolveError::Io(io::Error::other("strange")).into_env_error(&path);
+        assert_eq!(other.kind(), EnvErrorKind::Other);
+        Ok(())
+    }
+
+    #[test]
+    fn guards_clean_up_when_the_runtime_shuts_down() -> TestResult {
+        // Regression: clean-up handed to the blocking pool during shutdown could never run.
+        let dir = tempfile::tempdir()?;
+        let temp = dir.path().join(".file.vied-1.1.tmp");
+        std::fs::write(&temp, "partial")?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()?;
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let path = temp.clone();
+        runtime.spawn(async move {
+            let _guard = TempGuard(Some(path));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        runtime.block_on(started)?;
+        drop(runtime);
+        assert!(!temp.exists(), "the temporary file is removed");
+        Ok(())
+    }
+}

@@ -1,0 +1,17 @@
+---
+source: src/ui/render.rs
+expression: styled_screen(&editor)
+---
+abcdefgh            
+        xyz         
+日 本 語 abc           
+~                   
+ /v.txt   3,7-5 All 
+-- VISUAL BLOCK --  
+cursor: 4,2
+.#####..............
+.#####..............
+..####..............
+....................
+####################
+....................

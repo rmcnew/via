@@ -4,10 +4,11 @@
 //! services.
 
 mod input;
+pub mod osc52;
 mod render;
 mod sanitize;
 pub mod terminal;
 
 pub use input::{decode_event, decode_key};
 pub use render::draw;
-pub use sanitize::{sanitize, sanitize_tail, sanitize_to_width};
+pub use sanitize::{sanitize, sanitize_lines, sanitize_tail, sanitize_to_width};

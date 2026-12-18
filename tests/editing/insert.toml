@@ -1,0 +1,611 @@
+# Insert and Replace mode (plan M1.7; :help insert.txt).
+
+[[case]]
+name = "i_inserts_before_the_cursor_and_esc_moves_left"
+help = "i"
+before = "a|c"
+keys = "ib<Esc>"
+after = "a|bc"
+registers = { "." = "b" }
+
+[[case]]
+name = "a_appends_after_the_cursor"
+help = "a"
+before = "|ac"
+keys = "ab<Esc>"
+after = "a|bc"
+
+[[case]]
+name = "a_on_an_empty_line"
+help = "a"
+before = "|"
+keys = "ax<Esc>"
+after = "|x"
+
+[[case]]
+name = "big_a_appends_at_the_end"
+help = "A"
+before = "a|b"
+keys = "Ac<Esc>"
+after = "ab|c"
+
+[[case]]
+name = "big_i_inserts_at_the_first_non_blank"
+help = "I"
+before = "  ab|c"
+keys = "Ix<Esc>"
+after = "  |xabc"
+
+[[case]]
+name = "g_big_i_inserts_in_column_one"
+help = "gI"
+before = "  ab|c"
+keys = "gIx<Esc>"
+after = "|x  abc"
+
+[[case]]
+name = "o_opens_a_line_below_with_autoindent"
+help = "o"
+before = "  |a\nb"
+keys = "ox<Esc>"
+after = "  a\n  |x\nb"
+
+[[case]]
+name = "big_o_opens_a_line_above"
+help = "O"
+before = "a\n  |b"
+keys = "Ox<Esc>"
+after = "a\n  |x\n  b"
+
+[[case]]
+name = "o_then_esc_removes_the_autoindent"
+help = "'autoindent'"
+before = "  |a"
+keys = "o<Esc>"
+after = "  a\n|"
+
+[[case]]
+name = "counted_insert_repeats_the_text"
+help = "i"
+before = "|x"
+keys = "3iab<Esc>"
+after = "ababa|bx"
+
+[[case]]
+name = "counted_o_opens_several_lines"
+help = "o"
+before = "|a"
+keys = "2ox<Esc>"
+after = "a\nx\n|x"
+
+[[case]]
+name = "counted_a_repeats_after_the_cursor"
+help = "a"
+before = "|x"
+keys = "2a-<Esc>"
+after = "x-|-"
+
+[[case]]
+name = "enter_splits_the_line_with_autoindent"
+help = "i_<CR>"
+before = "  ab|c"
+keys = "i<CR><Esc>"
+after = "  ab\n | c"
+
+[[case]]
+name = "enter_drops_blanks_after_the_cursor_with_autoindent"
+help = "'autoindent'"
+before = "  ab|  c"
+keys = "i<CR><Esc>"
+after = "  ab\n | c"
+
+[[case]]
+name = "enter_without_autoindent"
+help = "i_<CR>"
+options = "noai"
+before = "  ab|c"
+keys = "i<CR><Esc>"
+after = "  ab\n|c"
+
+[[case]]
+name = "enter_on_an_autoindented_empty_line_removes_its_indent"
+help = "'autoindent'"
+before = "  |a"
+keys = "o<CR>x<Esc>"
+after = "  a\n\n  |x"
+
+[[case]]
+name = "backspace_deletes_before_the_cursor"
+help = "i_<BS>"
+before = "ab|c"
+keys = "i<BS><BS><Esc>"
+after = "|c"
+
+[[case]]
+name = "backspace_joins_lines_with_eol_in_backspace"
+help = "'backspace'"
+before = "ab\n|cd"
+keys = "i<BS><Esc>"
+after = "a|bcd"
+
+[[case]]
+name = "backspace_without_start_stops_at_the_insert_start"
+help = "'backspace'"
+options = "backspace=indent,eol"
+before = "ab|c"
+keys = "ix<BS><BS><Esc>"
+after = "a|bc"
+
+[[case]]
+name = "ctrl_h_is_backspace"
+help = "i_CTRL-H"
+before = "ab|c"
+keys = "i<C-h><Esc>"
+after = "|ac"
+
+[[case]]
+name = "ctrl_w_deletes_the_word_before"
+help = "i_CTRL-W"
+before = "foo bar|"
+keys = "A<C-w><Esc>"
+after = "foo| "
+
+[[case]]
+name = "ctrl_w_deletes_blanks_then_the_word"
+help = "i_CTRL-W"
+before = "foo bar  |x"
+keys = "i<C-w><Esc>"
+after = "foo| x"
+
+[[case]]
+name = "ctrl_u_deletes_the_inserted_text_first"
+help = "i_CTRL-U"
+before = "abc|"
+keys = "Axyz<C-u><Esc>"
+after = "ab|c"
+
+[[case]]
+name = "ctrl_u_then_deletes_to_the_indent"
+help = "i_CTRL-U"
+before = "  abc|"
+keys = "A<C-u><Esc>"
+after = " | "
+
+[[case]]
+name = "del_deletes_under_the_cursor"
+help = "i_<Del>"
+before = "a|bc"
+keys = "i<Del><Esc>"
+after = "|ac"
+
+[[case]]
+name = "del_at_the_end_joins_the_next_line"
+help = "i_<Del>"
+before = "a|b\ncd"
+keys = "A<Del><Esc>"
+after = "a|bcd"
+
+[[case]]
+name = "ctrl_t_and_ctrl_d_shift_the_line"
+help = "i_CTRL-T"
+options = "sw=4 et"
+before = "  a|b"
+keys = "i<C-t><Esc>"
+after = "    |ab"
+
+[[case]]
+name = "ctrl_d_shifts_left"
+help = "i_CTRL-D"
+options = "sw=4 et"
+before = "      a|b"
+keys = "i<C-d><Esc>"
+after = "    |ab"
+
+[[case]]
+name = "zero_ctrl_d_removes_the_indent"
+help = "i_0_CTRL-D"
+before = "    |"
+keys = "A0<C-d>x<Esc>"
+after = "|x"
+
+[[case]]
+name = "tab_inserts_a_tab"
+help = "i_<Tab>"
+before = "|a"
+keys = "i<Tab><Esc>"
+after = "|\ta"
+
+[[case]]
+name = "tab_with_expandtab_inserts_spaces"
+help = "'expandtab'"
+options = "et ts=4"
+before = "a|b"
+keys = "a<Tab><Esc>"
+after = "ab | "
+
+[[case]]
+name = "tab_with_softtabstop_mixes_tabs_and_spaces"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|"
+keys = "i<Tab><Tab><Tab>x<Esc>"
+after = "\t    |x"
+
+[[case]]
+name = "backspace_with_softtabstop_deletes_to_the_previous_stop"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|"
+keys = "i<Tab><Tab><Tab><BS>x<Esc>"
+after = "\t|x"
+
+[[case]]
+name = "ctrl_v_inserts_a_character_by_number"
+help = "i_CTRL-V_digit"
+before = "|"
+keys = "i<C-v>065<C-v>u00e9<C-v>x41<Esc>"
+after = "Aé|A"
+
+[[case]]
+name = "ctrl_v_inserts_a_control_character"
+help = "i_CTRL-V"
+before = "|"
+keys = "i<C-v><Esc><Esc>"
+after = "|\u001b"
+
+[[case]]
+name = "ctrl_v_tab_with_expandtab_inserts_a_tab"
+help = "i_CTRL-V"
+options = "et"
+before = "|"
+keys = "i<C-v><Tab><Esc>"
+after = "|\t"
+
+[[case]]
+name = "ctrl_r_inserts_a_register"
+help = "i_CTRL-R"
+before = "|foo"
+keys = "yiwA <C-r>\"<Esc>"
+after = "foo fo|o"
+
+[[case]]
+name = "ctrl_r_inserts_a_linewise_register"
+help = "i_CTRL-R"
+before = "|ab\ncd"
+keys = "yyjA<C-r>\"x<Esc>"
+after = "ab\ncdab\n|x"
+
+[[case]]
+name = "ctrl_r_ctrl_r_inserts_literally"
+help = "i_CTRL-R_CTRL-R"
+before = "|x"
+keys = '"ayy"ap0i<C-r><C-r>a<Esc>'
+after = "x\nx\n|x"
+
+[[case]]
+name = "ctrl_a_inserts_the_last_insert"
+help = "i_CTRL-A"
+before = "|x"
+keys = "iab<Esc>A<C-a><Esc>"
+after = "abxa|b"
+
+[[case]]
+name = "ctrl_at_inserts_the_last_insert_and_stops"
+help = "i_CTRL-@"
+before = "|x"
+keys = "iab<Esc>A<C-@>"
+after = "abxa|b"
+# Vim's string notation has no NUL, so :normal cannot type <C-@>.
+vim = false
+
+[[case]]
+name = "ctrl_e_and_ctrl_y_copy_from_the_lines_around"
+help = "i_CTRL-E"
+before = "abc\n|\nxyz"
+keys = "i<C-y><C-e><C-y><Esc>"
+after = "abc\nay|c\nxyz"
+
+[[case]]
+name = "ctrl_o_runs_one_normal_command"
+help = "i_CTRL-O"
+before = "|abc"
+keys = "ix<C-o>$y<Esc>"
+after = "xabc|y"
+
+[[case]]
+name = "ctrl_o_at_the_end_of_the_line_stays_past_it"
+help = "i_CTRL-O"
+before = "ab|c"
+keys = "A<C-o>0x<Esc>"
+after = "|xabc"
+
+[[case]]
+name = "ctrl_o_colon_returns_to_insert_mode"
+help = "i_CTRL-O"
+before = "ab|c"
+keys = "A<C-o>:<CR>x<Esc>"
+after = "abc|x"
+
+[[case]]
+name = "ctrl_o_colon_returns_to_insert_mode_when_abandoned"
+help = "i_CTRL-O"
+before = "ab|c"
+keys = "A<C-o>:<Esc>x<C-o>:<C-c>y<C-o>:<BS>z<Esc>"
+after = "abcxy|z"
+# Vim in Ex mode (-es), which the harness uses, stays in Normal mode here; Vim in a
+# terminal returns to Insert mode, as checked by typing the keys in a pseudo-terminal.
+vim = false
+
+[[case]]
+name = "arrow_keys_break_the_insert"
+help = "i_<Left>"
+before = "|ab"
+keys = "ix<Right><Right>y<Esc>"
+after = "xab|y"
+
+[[case]]
+name = "textwidth_wraps_while_typing"
+help = "'textwidth'"
+options = "tw=10"
+before = "|"
+keys = "iaaa bbb ccc ddd<Esc>"
+after = "aaa bbb\nccc dd|d"
+
+[[case]]
+name = "textwidth_wrap_keeps_the_indent"
+help = "'textwidth'"
+options = "tw=10"
+before = "  |"
+keys = "Aaaa bbb ccc<Esc>"
+after = "  aaa bbb\n  cc|c"
+
+[[case]]
+name = "gi_inserts_where_insert_stopped"
+help = "gi"
+before = "|ab\ncd"
+keys = "Ax<Esc>jgiy<Esc>"
+after = "abx|y\ncd"
+
+[[case]]
+name = "insert_in_an_empty_buffer"
+help = "i"
+before = "|"
+keys = "ihello<CR>world<Esc>"
+after = "hello\nworl|d"
+
+[[case]]
+name = "insert_multibyte_and_wide_text"
+help = "i"
+before = "a|b"
+keys = "ié日<Esc>"
+after = "aé|日b"
+
+[[case]]
+name = "insert_keyword_completion_next"
+help = "i_CTRL-N"
+before = "foobar foobaz\n|"
+keys = "ifoo<C-n><C-n><Esc>"
+after = "foobar foobaz\nfooba|z"
+
+[[case]]
+name = "insert_keyword_completion_previous"
+help = "i_CTRL-P"
+before = "foobar foobaz\n|"
+keys = "ifoo<C-p><Esc>"
+after = "foobar foobaz\nfooba|z"
+
+# Replace mode (:help Replace).
+
+[[case]]
+name = "big_r_replaces_characters"
+help = "R"
+before = "|abcd"
+keys = "Rxy<Esc>"
+after = "x|ycd"
+
+[[case]]
+name = "big_r_past_the_end_appends"
+help = "R"
+before = "a|b"
+keys = "Rxyz<Esc>"
+after = "axy|z"
+
+[[case]]
+name = "big_r_backspace_restores_the_text"
+help = "R"
+before = "|abcd"
+keys = "Rxyz<BS><BS><Esc>"
+after = "|xbcd"
+
+[[case]]
+name = "big_r_with_a_count"
+help = "R"
+before = "|abcd"
+keys = "2Rxy<Esc>"
+after = "xyx|y"
+
+[[case]]
+name = "big_r_enter_starts_a_new_line"
+help = "R"
+before = "|abcd"
+keys = "Rx<CR>y<Esc>"
+after = "x\n|ycd"
+
+[[case]]
+name = "big_r_backspace_over_an_autoindented_line_break_restores_the_text"
+help = "R"
+options = "ai bs=indent,eol,start"
+before = "  |abcd"
+keys = "Rx<CR>y<BS><BS><BS><BS><BS><Esc>"
+after = " | abcd"
+
+[[case]]
+name = "big_r_backspace_over_a_softtabstop_tab_restores_the_text"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefgh"
+keys = "Rz<Tab>x<BS><BS><Esc>"
+after = "|zbcdefgh"
+
+[[case]]
+name = "big_r_backspace_over_an_expanded_softtabstop_tab_restores_the_text"
+help = "'softtabstop'"
+options = "sts=4 et"
+before = "|abcdefgh"
+keys = "Rz<Tab>x<BS><BS><Esc>"
+after = "|zbcdefgh"
+
+[[case]]
+name = "big_r_tab_with_softtabstop_replaces_one_character"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefgh"
+keys = "Rz<Tab><Esc>"
+after = "z  | cdefgh"
+
+[[case]]
+name = "big_r_tabs_with_softtabstop_become_a_tab"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijkl"
+keys = "R<Tab><Tab><Esc>"
+after = "|\tcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_over_a_tab_from_softtabstop_leaves_spaces"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijkl"
+keys = "R<Tab><Tab><BS><Esc>"
+after = "   | abcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_twice_over_softtabstop_tabs_restores_the_text"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijkl"
+keys = "R<Tab><Tab><BS><BS><Esc>"
+after = "|abcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_over_spaces_kept_after_a_tab_restores_their_column"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijklmnop"
+keys = "R<Tab><Tab><Tab><BS><Esc>"
+after = "|\tcdefghijklmnop"
+
+[[case]]
+name = "big_r_backspace_over_softtabstop_tabs_past_the_end"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|ab"
+keys = "Rz<Tab><Tab>x<BS><BS><BS><Esc>"
+after = "|zb"
+
+[[case]]
+name = "big_r_backspace_after_typed_spaces_and_a_tab_goes_to_the_stop"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcdefghijkl"
+keys = "R  <Tab><BS><Esc>"
+after = "|abcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_after_a_typed_space_deletes_one"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|abcd"
+keys = "R  <BS><Esc>"
+after = "| bcd"
+
+[[case]]
+name = "big_r_expanded_tab_with_softtabstop_replaces_one_character"
+help = "'softtabstop'"
+options = "sts=4 et"
+before = "|abcdefgh"
+keys = "Rz<Tab><Esc>"
+after = "z  | cdefgh"
+
+[[case]]
+name = "big_r_backspace_over_expanded_tabs_restores_one_stop"
+help = "'softtabstop'"
+options = "sts=4 et"
+before = "|abcdefghijkl"
+keys = "R<Tab><Tab><BS><Esc>"
+after = "   | bcdefghijkl"
+
+[[case]]
+name = "big_r_backspace_over_expanded_tabs_after_a_character"
+help = "'softtabstop'"
+options = "sts=4 et"
+before = "|abcdefghijkl"
+keys = "Rz<Tab><Tab><BS><Esc>"
+after = "z  | cdefghijkl"
+
+[[case]]
+name = "backspace_after_typed_spaces_deletes_one_with_softtabstop"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|x"
+keys = "i  <BS><Esc>"
+after = "| x"
+
+[[case]]
+name = "backspace_after_a_softtabstop_tab_and_typed_spaces_deletes_one"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|x"
+keys = "i<Tab>  <BS><Esc>"
+after = "    | x"
+
+[[case]]
+name = "backspace_after_a_space_and_a_softtabstop_tab_goes_to_the_stop"
+help = "'softtabstop'"
+options = "sts=4"
+before = "|x"
+keys = "i <Tab><BS><Esc>"
+after = "|x"
+
+[[case]]
+name = "insert_key_toggles_replace_mode"
+help = "i_<Insert>"
+before = "|abcd"
+keys = "ix<Insert>y<Esc>"
+after = "x|ybcd"
+
+[[case]]
+name = "ctrl_o_bar_beyond_the_end_resumes_past_it"
+help = "i_CTRL-O"
+before = "|abc"
+keys = "i<C-o>80|x<Esc>"
+after = "abc|x"
+
+[[case]]
+name = "ctrl_t_rounds_up_to_shiftwidth"
+help = "i_CTRL-T"
+options = "sw=4 et"
+before = "     |a"
+keys = "i<C-t><Esc>"
+after = "       | a"
+
+[[case]]
+name = "insert_keyword_completion_previous_twice"
+help = "i_CTRL-P"
+before = "foobar foobaz\n|"
+keys = "ifoo<C-p><C-p><Esc>"
+after = "foobar foobaz\nfooba|r"
+
+[[case]]
+name = "insert_keyword_completion_back_to_the_original"
+help = "i_CTRL-P"
+before = "foobar foobaz\n|"
+keys = "ifoo<C-p><C-p><C-p><Esc>"
+after = "foobar foobaz\nfo|o"
+
+[[case]]
+name = "insert_keyword_completion_next_after_previous"
+help = "i_CTRL-N"
+before = "foobar foobaz\n|"
+keys = "ifoo<C-p><C-p><C-n><Esc>"
+after = "foobar foobaz\nfooba|z"

@@ -428,6 +428,9 @@ options! {
     IsKeyword { name: "iskeyword", short: Some("isk"), kind: StringList, scope: Buffer,
         default: DefaultValue::Str("@,48-57,_,192-255"), rule: Rule::Any,
         description: "Characters that are part of a word." },
+    JoinSpaces { name: "joinspaces", short: Some("js"), kind: Bool, scope: Global,
+        default: DefaultValue::Bool(true), rule: Rule::Any,
+        description: "Insert two spaces after a '.', '?' or '!' when joining lines." },
     LastStatus { name: "laststatus", short: Some("ls"), kind: Number, scope: Global,
         default: DefaultValue::Number(2), rule: Rule::Range(0, 2),
         description: "When the last window has a status line." },
@@ -461,6 +464,9 @@ options! {
     RelativeNumber { name: "relativenumber", short: Some("rnu"), kind: Bool, scope: Window,
         default: DefaultValue::Bool(false), rule: Rule::Any,
         description: "Show line numbers relative to the cursor." },
+    Report { name: "report", short: None, kind: Number, scope: Global,
+        default: DefaultValue::Number(2), rule: Rule::Range(0, i64::MAX),
+        description: "Report changes of more than this many lines." },
     Scroll { name: "scroll", short: Some("scr"), kind: Number, scope: Window,
         default: DefaultValue::Number(0), rule: Rule::Range(0, i64::MAX),
         description: "Lines scrolled by CTRL-D and CTRL-U; 0 means half the window." },
@@ -679,7 +685,16 @@ impl OptionStore {
     #[requires(id.def().kind == OptionKind::Bool, "the option is a boolean option")]
     #[must_use]
     pub fn flag(&self, id: OptionId, context: OptionContext<'_>) -> bool {
-        matches!(self.get(id, context), OptionValue::Bool(true))
+        match self.get(id, context) {
+            OptionValue::Bool(value) => value,
+            _ => {
+                crate::core::violation::report(
+                    "OptionStore::flag",
+                    "the option is a boolean option",
+                );
+                false
+            }
+        }
     }
 
     /// Returns the effective value of a number option.
@@ -692,7 +707,13 @@ impl OptionStore {
     pub fn number(&self, id: OptionId, context: OptionContext<'_>) -> i64 {
         match self.get(id, context) {
             OptionValue::Number(n) => n,
-            _ => 0,
+            _ => {
+                crate::core::violation::report(
+                    "OptionStore::number",
+                    "the option is a number option",
+                );
+                0
+            }
         }
     }
 }
@@ -870,5 +891,15 @@ mod tests {
     #[should_panic(expected = "the option is a number option")]
     fn reading_a_flag_as_a_number_violates_the_contract() {
         let _ = OptionStore::default().number(OptionId::Wrap, OptionContext::default());
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "contracts are checked only with debug assertions"
+    )]
+    #[should_panic(expected = "the option is a boolean option")]
+    fn reading_a_number_as_a_flag_violates_the_contract() {
+        let _ = OptionStore::default().flag(OptionId::TabStop, OptionContext::default());
     }
 }

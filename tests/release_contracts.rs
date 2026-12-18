@@ -1,27 +1,174 @@
 //! Release builds compile contracts out (design D34, AGENTS.md §7.1): a call that violates a
-//! precondition must not panic, and the function's own check must handle the input.
+//! precondition must not panic, and the function's own check must handle the input and log the
+//! violation.
 //!
 //! Run with `cargo test --release --test release_contracts`. In debug builds the contracts
 //! panic by design, so this file compiles to no tests there.
 #![cfg(not(debug_assertions))]
 
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tracing::subscriber::DefaultGuard;
+use vied::core::buffer::{Buffer, BufferId};
+use vied::core::event::JournalRecord;
 use vied::core::options::{OptionContext, OptionId, OptionStore};
-use vied::core::text::{ByteIdx, LineIdx, Text, TextError};
+use vied::core::text::{ByteIdx, CharIdx, Edit, LineIdx, Text, TextError, Transaction};
+use vied::env::{CommandSpec, EnvErrorKind, EnvHandle, EnvPath, LocalEnv};
+use vied::persist::format::{FormatError, encode_record};
+
+/// Collects what the log subscriber writes.
+#[derive(Debug, Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Sends this thread's log to `self` until the guard is dropped.
+    fn install(&self) -> DefaultGuard {
+        let sink = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    /// Asserts that one contract violation in `function` was logged, and clears the log.
+    fn take_violation(&self, function: &str) {
+        let text = self.text();
+        assert!(
+            text.contains("contract violation") && text.contains(function),
+            "expected a logged violation in {function}, got: {text:?}"
+        );
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[test]
-fn violated_preconditions_return_errors_instead_of_panicking() {
+fn text_conversions_return_errors_and_log_violations() {
+    let log = Captured::default();
+    let _guard = log.install();
     let text = Text::from("abc");
     assert_eq!(
         text.byte_to_char(ByteIdx::new(10)),
         Err(TextError::ByteOutOfBounds { offset: 10, len: 3 })
     );
+    log.take_violation("Text::byte_to_char");
+    assert_eq!(
+        text.char_to_byte(CharIdx::new(10)),
+        Err(TextError::CharOutOfBounds { index: 10, len: 3 })
+    );
+    log.take_violation("Text::char_to_byte");
+    assert_eq!(
+        text.byte_to_line(ByteIdx::new(10)),
+        Err(TextError::ByteOutOfBounds { offset: 10, len: 3 })
+    );
+    log.take_violation("Text::byte_to_line");
     assert_eq!(
         text.line_to_byte(LineIdx::new(5)),
         Err(TextError::LineOutOfBounds { line: 5, count: 1 })
     );
-    // Reading a boolean option as a number violates a contract; the body still answers.
+    log.take_violation("Text::line_to_byte");
     assert_eq!(
-        OptionStore::default().number(OptionId::Wrap, OptionContext::default()),
-        0
+        text.byte_to_position(ByteIdx::new(10)),
+        Err(TextError::ByteOutOfBounds { offset: 10, len: 3 })
     );
+    log.take_violation("Text::byte_to_position");
+}
+
+#[test]
+fn malformed_transactions_change_nothing_and_log_violations() {
+    let log = Captured::default();
+    let _guard = log.install();
+    let outside = || Transaction::new(vec![Edit::new(ByteIdx::new(10)..ByteIdx::new(12), "x")]);
+    let mut text = Text::from("abc");
+    assert!(matches!(
+        text.apply(&outside()),
+        Err(TextError::MalformedTransaction { .. })
+    ));
+    assert_eq!(text.contents(), "abc");
+    log.take_violation("Text::apply");
+    let mut buffer = Buffer::new(BufferId::default(), None);
+    let revision = buffer.revision();
+    assert!(matches!(
+        buffer.apply(&outside()),
+        Err(TextError::MalformedTransaction { .. })
+    ));
+    assert_eq!(buffer.revision(), revision);
+    log.take_violation("Buffer::apply");
+}
+
+#[test]
+fn option_reads_of_the_wrong_kind_answer_and_log_violations() {
+    let log = Captured::default();
+    let _guard = log.install();
+    let store = OptionStore::default();
+    // Reading a boolean option as a number violates a contract; the body still answers.
+    assert_eq!(store.number(OptionId::Wrap, OptionContext::default()), 0);
+    log.take_violation("OptionStore::number");
+    assert!(!store.flag(OptionId::TabStop, OptionContext::default()));
+    log.take_violation("OptionStore::flag");
+}
+
+#[tokio::test]
+async fn environment_calls_return_errors_and_log_violations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let log = Captured::default();
+    let _guard = log.install();
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("f");
+    std::fs::write(&file, "data")?;
+    let env = EnvHandle::new(Arc::new(LocalEnv::new()));
+    let path = EnvPath::from_local(&file)?;
+
+    let error = env.read_to_end(&path, 0).await.err();
+    assert_eq!(error.map(|e| e.kind()), Some(EnvErrorKind::InvalidInput));
+    log.take_violation("EnvHandle::read_to_end");
+
+    let error = env.spawn(&CommandSpec::new("")).await.err();
+    assert_eq!(error.map(|e| e.kind()), Some(EnvErrorKind::InvalidInput));
+    log.take_violation("EnvHandle::spawn");
+
+    // The largest limit cannot overflow the length check.
+    assert_eq!(env.read_to_end(&path, usize::MAX).await?, b"data");
+    Ok(())
+}
+
+#[test]
+fn a_journal_record_numbered_zero_is_refused_and_logged() {
+    let log = Captured::default();
+    let _guard = log.install();
+    let mut out = Vec::new();
+    let record = JournalRecord {
+        seq: 0,
+        transaction: Transaction::single(Edit::insert(ByteIdx::new(0), "x")),
+    };
+    // Replay would skip a record numbered 0, losing the edit without a word.
+    assert!(matches!(
+        encode_record(&mut out, &record),
+        Err(FormatError::Sequence)
+    ));
+    assert!(out.is_empty());
+    log.take_violation("format::encode_record");
 }

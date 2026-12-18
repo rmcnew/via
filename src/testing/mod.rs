@@ -8,4 +8,4 @@
 pub mod conformance;
 mod memory_env;
 
-pub use memory_env::{MemoryEnv, ScriptedProcess};
+pub use memory_env::{MemoryEnv, ScriptedProcess, WriteStep};

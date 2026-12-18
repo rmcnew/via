@@ -1,58 +1,539 @@
-//! Modes and the Normal-mode command grammar (design §6.1, §6.3).
+//! The editing engine's grammar: modes, motions, operators, text objects, and the command
+//! parser (design §6.1, §6.3).
 //!
-//! The parser is an explicit state machine that accumulates keys until they form a command.
-//! M0 covers counts, vertical motions, `gg`/`G`, and the scrolling commands; operators,
-//! registers, and the other motions extend the same state machine in M1.
+//! The parser turns keys into a typed [`NormalCommand`]; the editor executes it. Motion and
+//! text-object algorithms are pure functions over [`Text`](crate::core::text::Text) in
+//! [`motion`] and [`textobj`].
 
+pub mod motion;
+mod parser;
+pub mod textobj;
+pub mod word;
+
+use std::fmt;
 use std::num::NonZeroUsize;
 
-use crate::core::keymap::{Key, KeyInput};
+pub use parser::{NormalParser, ParseContext, ParseStep};
 
-/// The editor's mode (design §6.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+use crate::core::registers::RegisterName;
+
+/// A command count: at least 1 when given.
+pub type Count = NonZeroUsize;
+
+/// The kind of a Visual selection (`:help visual-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VisualKind {
+    /// Characterwise (`v`).
+    #[default]
+    Char,
+    /// Linewise (`V`).
+    Line,
+    /// Blockwise (`<C-v>`).
+    Block,
+}
+
+/// The editor's current mode (design §6.1). Operator-pending is a state of the parser, not a
+/// mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Mode {
     /// Normal mode.
     #[default]
     Normal,
-    /// Command-line mode, entered with `:`.
+    /// Insert mode.
+    Insert,
+    /// Replace mode (`R`).
+    Replace,
+    /// Visual mode.
+    Visual(VisualKind),
+    /// Command-line mode (`:`).
     CommandLine,
+    /// Insert mode suspended for one Normal-mode command (`<C-o>`).
+    InsertNormal,
 }
 
-/// A count typed before a command (`3j`); never zero.
-pub type Count = NonZeroUsize;
+impl Mode {
+    /// Returns the text `showmode` shows for the mode, or `None` for Normal mode.
+    #[must_use]
+    pub fn show(self) -> Option<&'static str> {
+        match self {
+            Mode::Normal | Mode::CommandLine => None,
+            Mode::Insert => Some("-- INSERT --"),
+            Mode::Replace => Some("-- REPLACE --"),
+            Mode::InsertNormal => Some("-- (insert) --"),
+            Mode::Visual(VisualKind::Char) => Some("-- VISUAL --"),
+            Mode::Visual(VisualKind::Line) => Some("-- VISUAL LINE --"),
+            Mode::Visual(VisualKind::Block) => Some("-- VISUAL BLOCK --"),
+        }
+    }
 
-/// A cursor motion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    /// Returns `true` in Insert and Replace mode, where the cursor may sit after the last
+    /// character of a line.
+    #[must_use]
+    pub fn is_insert(self) -> bool {
+        matches!(self, Mode::Insert | Mode::Replace)
+    }
+}
+
+/// The type of a motion, which decides what an operator acts on (`:help motion.txt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MotionKind {
+    /// Characterwise; the character at the end is not included.
+    Exclusive,
+    /// Characterwise; the character at the end is included.
+    Inclusive,
+    /// Whole lines.
+    Linewise,
+    /// A block of display columns.
+    Blockwise,
+}
+
+/// Which way `f`, `F`, `t`, and `T` search, and whether they stop before the character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FindKind {
+    /// `f`: forward, onto the character.
+    Forward,
+    /// `F`: backward, onto the character.
+    Backward,
+    /// `t`: forward, just before the character.
+    TillForward,
+    /// `T`: backward, just after the character.
+    TillBackward,
+}
+
+impl FindKind {
+    /// Returns `true` for `f` and `t`.
+    #[must_use]
+    pub fn is_forward(self) -> bool {
+        matches!(self, FindKind::Forward | FindKind::TillForward)
+    }
+
+    /// Returns `true` for `t` and `T`.
+    #[must_use]
+    pub fn is_till(self) -> bool {
+        matches!(self, FindKind::TillForward | FindKind::TillBackward)
+    }
+
+    /// Returns the search in the other direction (for `,`).
+    #[must_use]
+    pub fn reversed(self) -> Self {
+        match self {
+            FindKind::Forward => FindKind::Backward,
+            FindKind::Backward => FindKind::Forward,
+            FindKind::TillForward => FindKind::TillBackward,
+            FindKind::TillBackward => FindKind::TillForward,
+        }
+    }
+}
+
+/// A cursor motion (`:help motion.txt`, design §6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Motion {
-    /// `j`: down by lines.
+    /// `h`, `<Left>`, `<C-h>`.
+    Left,
+    /// `l`, `<Right>`.
+    Right,
+    /// `<BS>`: like `h`, but wraps to the previous line (`whichwrap` `b`).
+    BackspaceLeft,
+    /// `<Space>`: like `l`, but wraps to the next line (`whichwrap` `s`).
+    SpaceRight,
+    /// `0`, `<Home>`.
+    LineStart,
+    /// `^`.
+    FirstNonBlank,
+    /// `$`, `<End>`.
+    LineEnd,
+    /// `g_`.
+    LastNonBlank,
+    /// `|`.
+    Column,
+    /// `f`, `F`, `t`, `T`.
+    Find {
+        /// Direction and stopping rule.
+        kind: FindKind,
+        /// The character to find.
+        ch: char,
+    },
+    /// `;`.
+    RepeatFind,
+    /// `,`.
+    RepeatFindReverse,
+    /// `j`, `<Down>`, `<C-j>`, `<C-n>`.
     Down,
-    /// `k`: up by lines.
+    /// `k`, `<Up>`, `<C-p>`.
     Up,
-    /// `gg`: to line `count`, or the first line.
+    /// `gj`.
+    ScreenDown,
+    /// `gk`.
+    ScreenUp,
+    /// `+`, `<CR>`.
+    NextLine,
+    /// `-`.
+    PrevLine,
+    /// `_`.
+    CurrentLine,
+    /// `G`.
+    GotoLine,
+    /// `gg`.
     FirstLine,
-    /// `G`: to line `count`, or the last line.
-    LastLine,
+    /// `{count}%`.
+    Percent,
+    /// `w` (`W` when `big`).
+    WordForward {
+        /// `W`: words are separated by blanks only.
+        big: bool,
+    },
+    /// `b` (`B`).
+    WordBackward {
+        /// `B`.
+        big: bool,
+    },
+    /// `e` (`E`).
+    WordEnd {
+        /// `E`.
+        big: bool,
+    },
+    /// `ge` (`gE`).
+    WordEndBackward {
+        /// `gE`.
+        big: bool,
+    },
+    /// `)`.
+    SentenceForward,
+    /// `(`.
+    SentenceBackward,
+    /// `}`.
+    ParagraphForward,
+    /// `{`.
+    ParagraphBackward,
+    /// `]]`.
+    SectionForward,
+    /// `[[`.
+    SectionBackward,
+    /// `][`.
+    SectionEndForward,
+    /// `[]`.
+    SectionEndBackward,
+    /// `H`.
+    ScreenTop,
+    /// `M`.
+    ScreenMiddle,
+    /// `L`.
+    ScreenBottom,
+    /// `%`.
+    MatchPair,
+    /// `[(`, `[{`, `])`, `]}`.
+    Unmatched {
+        /// The bracket searched for: `(`, `{`, `)`, or `}`.
+        bracket: char,
+    },
+    /// `` `{mark} `` and `'{mark}`.
+    Mark {
+        /// The mark's name.
+        name: char,
+        /// `'`: the first non-blank of the mark's line, linewise.
+        linewise: bool,
+    },
+}
+
+impl Motion {
+    /// Returns `true` for motions that are jumps and set the previous-context mark
+    /// (`:help jump-motions`).
+    #[must_use]
+    pub fn is_jump(self) -> bool {
+        matches!(
+            self,
+            Motion::GotoLine
+                | Motion::FirstLine
+                | Motion::Percent
+                | Motion::MatchPair
+                | Motion::SentenceForward
+                | Motion::SentenceBackward
+                | Motion::ParagraphForward
+                | Motion::ParagraphBackward
+                | Motion::SectionForward
+                | Motion::SectionBackward
+                | Motion::SectionEndForward
+                | Motion::SectionEndBackward
+                | Motion::ScreenTop
+                | Motion::ScreenMiddle
+                | Motion::ScreenBottom
+                | Motion::Mark { .. }
+        )
+    }
+}
+
+/// An operator (`:help operator`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Operator {
+    /// `d`.
+    Delete,
+    /// `c`.
+    Change,
+    /// `y`.
+    Yank,
+    /// `<`.
+    ShiftLeft,
+    /// `>`.
+    ShiftRight,
+    /// `=`.
+    Indent,
+    /// `g~` (and `~` in Visual mode).
+    ToggleCase,
+    /// `gu` (and `u` in Visual mode).
+    Lowercase,
+    /// `gU` (and `U` in Visual mode).
+    Uppercase,
+    /// `g?`.
+    Rot13,
+    /// `gq`.
+    Format,
+    /// `gw`: format, keeping the cursor.
+    FormatKeepCursor,
+}
+
+impl Operator {
+    /// Returns the keys that type the operator.
+    #[must_use]
+    pub fn keys(self) -> &'static str {
+        match self {
+            Operator::Delete => "d",
+            Operator::Change => "c",
+            Operator::Yank => "y",
+            Operator::ShiftLeft => "<",
+            Operator::ShiftRight => ">",
+            Operator::Indent => "=",
+            Operator::ToggleCase => "g~",
+            Operator::Lowercase => "gu",
+            Operator::Uppercase => "gU",
+            Operator::Rot13 => "g?",
+            Operator::Format => "gq",
+            Operator::FormatKeepCursor => "gw",
+        }
+    }
+
+    /// Returns `true` for operators that change the text.
+    #[must_use]
+    pub fn changes_text(self) -> bool {
+        self != Operator::Yank
+    }
+}
+
+/// The kind of a text object (`:help text-objects`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextObjectKind {
+    /// `iw`, `aw` (`iW`, `aW` when `big`).
+    Word {
+        /// `W`.
+        big: bool,
+    },
+    /// `is`, `as`.
+    Sentence,
+    /// `ip`, `ap`.
+    Paragraph,
+    /// `i(`, `a[`, `iB`, and the other bracket objects; holds the opening bracket.
+    Bracket {
+        /// The opening bracket: `(`, `[`, `{`, or `<`.
+        open: char,
+    },
+    /// `it`, `at`.
+    Tag,
+    /// `i"`, `a'`, `` i` ``; holds the quote character.
+    Quote {
+        /// The quote character.
+        quote: char,
+    },
+}
+
+/// A text object: its kind and whether it is the inner (`i`) or whole (`a`) object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextObject {
+    /// What it selects.
+    pub kind: TextObjectKind,
+    /// `i`: without surrounding white space or delimiters.
+    pub inner: bool,
+}
+
+/// What an operator acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Target {
+    /// The text a motion moves over.
+    Motion(Motion),
+    /// A text object.
+    TextObject(TextObject),
+    /// Whole lines: the operator doubled (`dd`, `cc`, `>>`, `gUU`).
+    Lines,
+    /// The Visual selection.
+    Selection,
 }
 
 /// A scrolling command (`:help scrolling`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scroll {
-    /// `<C-e>`: scroll the text up by lines.
+    /// `<C-e>`.
     LinesDown,
-    /// `<C-y>`: scroll the text down by lines.
+    /// `<C-y>`.
     LinesUp,
-    /// `<C-d>`: scroll down by half a window (the `scroll` option).
+    /// `<C-d>`.
     HalfPageDown,
-    /// `<C-u>`: scroll up by half a window.
+    /// `<C-u>`.
     HalfPageUp,
-    /// `<C-f>`: scroll down by pages.
+    /// `<C-f>`, `<PageDown>`.
     PageDown,
-    /// `<C-b>`: scroll up by pages.
+    /// `<C-b>`, `<PageUp>`.
     PageUp,
+    /// `zt` and `z<CR>` (which also moves to the first non-blank).
+    CursorTop {
+        /// `z<CR>`.
+        first_non_blank: bool,
+    },
+    /// `zz` and `z.`.
+    CursorMiddle {
+        /// `z.`.
+        first_non_blank: bool,
+    },
+    /// `zb` and `z-`.
+    CursorBottom {
+        /// `z-`.
+        first_non_blank: bool,
+    },
+    /// `zh`.
+    ColumnsLeft,
+    /// `zl`.
+    ColumnsRight,
+    /// `zs`.
+    CursorStart,
+    /// `ze`.
+    CursorEnd,
 }
 
-/// A fully parsed Normal-mode command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where an Insert session starts (`:help inserting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InsertEntry {
+    /// `i`.
+    Before,
+    /// `a`.
+    After,
+    /// `I`.
+    LineStart,
+    /// `A`.
+    LineEnd,
+    /// `gI`.
+    Column0,
+    /// `o`.
+    OpenBelow,
+    /// `O`.
+    OpenAbove,
+    /// `gi`: where Insert mode was last stopped.
+    LastInsert,
+    /// `R`.
+    Replace,
+}
+
+/// How `p` and its variants put text (`:help p`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct PutStyle {
+    /// `P`: before the cursor.
+    pub before: bool,
+    /// `gp`, `gP`: the cursor ends just after the new text.
+    pub cursor_after: bool,
+    /// `]p`, `[p`: adjust the indent to the current line.
+    pub indent: bool,
+}
+
+/// A Normal-mode command that acts directly (`:help normal-index`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// Enter Insert or Replace mode.
+    Insert(InsertEntry),
+    /// `r{char}` (`r<CR>` replaces with a line break, given as `'\n'`).
+    ReplaceChar(char),
+    /// `J` (`gJ` without inserting spaces).
+    Join {
+        /// `J`: insert a space and remove leading white space.
+        spaces: bool,
+    },
+    /// `p`, `P`, `gp`, `gP`, `]p`, `[p`.
+    Put(PutStyle),
+    /// `~`.
+    ToggleCaseChar,
+    /// `u`.
+    Undo,
+    /// `<C-r>`.
+    Redo,
+    /// `U`.
+    UndoLine,
+    /// `g-`.
+    UndoOlder,
+    /// `g+`.
+    UndoNewer,
+    /// `<C-a>` (`<C-x>` when `negative`).
+    Increment {
+        /// `<C-x>`.
+        negative: bool,
+    },
+    /// `ga`.
+    ShowAscii,
+    /// `g8`.
+    ShowUtf8,
+    /// `<C-g>`.
+    FileInfo,
+    /// `v`, `V`, `<C-v>` in Normal mode, or a change of selection kind in Visual mode.
+    Visual(VisualKind),
+    /// `gv`.
+    Reselect,
+    /// `o` in Visual mode: go to the other end of the selection.
+    SelectionOtherEnd,
+    /// `O` in Visual block mode: go to the other corner on the same line.
+    SelectionOtherCorner,
+    /// `I` in Visual block mode (and the linewise and characterwise forms).
+    VisualInsert,
+    /// `A` in Visual block mode.
+    VisualAppend,
+    /// `r{char}` in Visual mode.
+    VisualReplace(char),
+    /// `J`/`gJ` in Visual mode.
+    VisualJoin {
+        /// `J`.
+        spaces: bool,
+    },
+    /// `p`/`P` in Visual mode.
+    VisualPut {
+        /// `P`: keep the unnamed register.
+        keep_register: bool,
+    },
+    /// `$` in Visual block mode extends every line to its end; handled as a motion, so not
+    /// here. `<Esc>` and `<C-c>` in Visual mode.
+    ExitVisual,
+    /// `:`.
+    CommandLine,
+    /// `.`.
+    Repeat,
+    /// `q{register}`.
+    Record(RegisterName),
+    /// `q` while recording.
+    StopRecording,
+    /// `@{register}`; `@@` is given as `None`.
+    Execute(Option<RegisterName>),
+    /// `m{mark}`.
+    SetMark(char),
+    /// `<C-o>`.
+    JumpOlder,
+    /// `<C-i>`, `<Tab>`.
+    JumpNewer,
+    /// `g;`.
+    ChangeOlder,
+    /// `g,`.
+    ChangeNewer,
+    /// `ZZ`.
+    WriteQuit,
+    /// `ZQ`.
+    QuitDiscard,
+    /// `<C-l>`.
+    Redraw,
+}
+
+/// A fully parsed Normal-mode or Visual-mode command (design §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NormalCommand {
     /// Move the cursor.
     Motion {
@@ -63,255 +544,48 @@ pub enum NormalCommand {
     },
     /// Scroll the window.
     Scroll {
-        /// The kind of scrolling.
+        /// The scroll command.
         scroll: Scroll,
         /// The count, if one was typed.
         count: Option<Count>,
     },
-    /// Enter another mode.
-    EnterMode {
-        /// The mode to enter.
-        mode: Mode,
+    /// Select a text object in Visual mode.
+    SelectObject {
+        /// The object.
+        object: TextObject,
+        /// The count, if one was typed.
+        count: Option<Count>,
+    },
+    /// Apply an operator.
+    Operator {
+        /// The operator.
+        operator: Operator,
+        /// The register prefix (`"x`).
+        register: Option<RegisterName>,
+        /// The product of the counts before and after the operator.
+        count: Option<Count>,
+        /// What it acts on.
+        target: Target,
+        /// The motion type forced with `v`, `V`, or `<C-v>` (`:help o_v`).
+        force: Option<MotionKind>,
+    },
+    /// A command that acts directly.
+    Action {
+        /// The action.
+        action: Action,
+        /// The count, if one was typed.
+        count: Option<Count>,
+        /// The register prefix.
+        register: Option<RegisterName>,
     },
 }
 
-/// The result of feeding one key to the parser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParseStep {
-    /// More keys are needed.
-    Pending,
-    /// The keys form a command.
-    Complete(NormalCommand),
-    /// The keys form no command; the parser has been reset (Vim beeps).
-    Invalid,
-    /// `<Esc>` cancelled a partly typed command.
-    Cancelled,
-}
-
-/// The Normal-mode command parser.
-///
-/// # Examples
-///
-/// ```
-/// use vied::core::edit::{Motion, NormalCommand, NormalParser, ParseStep};
-/// use vied::core::keymap::KeyInput;
-///
-/// let mut parser = NormalParser::default();
-/// assert_eq!(parser.feed(KeyInput::char('1')), ParseStep::Pending);
-/// assert_eq!(parser.feed(KeyInput::char('2')), ParseStep::Pending);
-/// assert_eq!(parser.pending_keys(), "12");
-/// let ParseStep::Complete(NormalCommand::Motion { motion, count }) =
-///     parser.feed(KeyInput::char('j'))
-/// else {
-///     panic!("12j is a complete motion");
-/// };
-/// assert_eq!(motion, Motion::Down);
-/// assert_eq!(count.map(|c| c.get()), Some(12));
-/// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NormalParser {
-    count: Option<Count>,
-    prefix_g: bool,
-    typed: String,
-}
-
-impl NormalParser {
-    /// Feeds one key.
-    pub fn feed(&mut self, key: KeyInput) -> ParseStep {
-        if key.code() == Key::Esc && key.modifiers().is_empty() {
-            let had_pending = !self.typed.is_empty();
-            self.reset();
-            return if had_pending {
-                ParseStep::Cancelled
-            } else {
-                ParseStep::Invalid
-            };
-        }
-        if self.prefix_g {
-            let command = match key.plain_char() {
-                Some('g') => Some(NormalCommand::Motion {
-                    motion: Motion::FirstLine,
-                    count: self.count,
-                }),
-                _ => None,
-            };
-            return self.finish(command);
-        }
-        if let Some(digit) = key.plain_char().and_then(|c| c.to_digit(10))
-            && (digit != 0 || self.count.is_some())
-        {
-            self.push_digit(digit);
-            self.typed.push_str(&key.to_string());
-            return ParseStep::Pending;
-        }
-        let count = self.count;
-        let command = match (key.plain_char(), key.modifiers().ctrl, key.code()) {
-            (Some('j'), _, _) => Some(NormalCommand::Motion {
-                motion: Motion::Down,
-                count,
-            }),
-            (Some('k'), _, _) => Some(NormalCommand::Motion {
-                motion: Motion::Up,
-                count,
-            }),
-            (Some('G'), _, _) => Some(NormalCommand::Motion {
-                motion: Motion::LastLine,
-                count,
-            }),
-            (Some('g'), _, _) => {
-                self.prefix_g = true;
-                self.typed.push('g');
-                return ParseStep::Pending;
-            }
-            (Some(':'), _, _) if count.is_none() => Some(NormalCommand::EnterMode {
-                mode: Mode::CommandLine,
-            }),
-            (None, true, Key::Char(c))
-                if key.modifiers() == crate::core::keymap::Modifiers::CTRL =>
-            {
-                let scroll = match c {
-                    'e' => Some(Scroll::LinesDown),
-                    'y' => Some(Scroll::LinesUp),
-                    'd' => Some(Scroll::HalfPageDown),
-                    'u' => Some(Scroll::HalfPageUp),
-                    'f' => Some(Scroll::PageDown),
-                    'b' => Some(Scroll::PageUp),
-                    _ => None,
-                };
-                scroll.map(|scroll| NormalCommand::Scroll { scroll, count })
-            }
-            (None, false, Key::Down) => Some(NormalCommand::Motion {
-                motion: Motion::Down,
-                count,
-            }),
-            (None, false, Key::Up) => Some(NormalCommand::Motion {
-                motion: Motion::Up,
-                count,
-            }),
-            (None, false, Key::PageDown) => Some(NormalCommand::Scroll {
-                scroll: Scroll::PageDown,
-                count,
-            }),
-            (None, false, Key::PageUp) => Some(NormalCommand::Scroll {
-                scroll: Scroll::PageUp,
-                count,
-            }),
-            _ => None,
-        };
-        self.finish(command)
-    }
-
-    /// Returns the keys typed so far, for the `showcmd` area.
-    #[must_use]
-    pub fn pending_keys(&self) -> &str {
-        &self.typed
-    }
-
-    /// Discards any partly typed command.
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    fn push_digit(&mut self, digit: u32) {
-        // Vim caps counts rather than overflowing; so does vied.
-        let current = self.count.map_or(0, NonZeroUsize::get);
-        let next = current
-            .saturating_mul(10)
-            .saturating_add(usize::try_from(digit).unwrap_or(0))
-            .min(999_999_999);
-        self.count = NonZeroUsize::new(next);
-    }
-
-    fn finish(&mut self, command: Option<NormalCommand>) -> ParseStep {
-        self.reset();
-        match command {
-            Some(command) => ParseStep::Complete(command),
-            None => ParseStep::Invalid,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::keymap::{NotationContext, parse_keys};
-
-    fn run(notation: &str) -> Vec<ParseStep> {
-        let mut parser = NormalParser::default();
-        parse_keys(notation, NotationContext::default())
-            .expect("valid notation")
-            .into_iter()
-            .map(|key| parser.feed(key))
-            .collect()
-    }
-
-    fn count(n: usize) -> Option<Count> {
-        NonZeroUsize::new(n)
-    }
-
-    #[test]
-    fn gg_and_g_take_counts() {
-        assert_eq!(
-            run("gg").last(),
-            Some(&ParseStep::Complete(NormalCommand::Motion {
-                motion: Motion::FirstLine,
-                count: None
-            }))
-        );
-        assert_eq!(
-            run("10G").last(),
-            Some(&ParseStep::Complete(NormalCommand::Motion {
-                motion: Motion::LastLine,
-                count: count(10)
-            }))
-        );
-        assert_eq!(
-            run("5gg").last(),
-            Some(&ParseStep::Complete(NormalCommand::Motion {
-                motion: Motion::FirstLine,
-                count: count(5)
-            }))
-        );
-    }
-
-    #[test]
-    fn scrolling_keys_parse() {
-        assert_eq!(
-            run("3<C-e>").last(),
-            Some(&ParseStep::Complete(NormalCommand::Scroll {
-                scroll: Scroll::LinesDown,
-                count: count(3)
-            }))
-        );
-        assert_eq!(
-            run("<C-D>").last(),
-            Some(&ParseStep::Complete(NormalCommand::Scroll {
-                scroll: Scroll::HalfPageDown,
-                count: None
-            }))
-        );
-    }
-
-    #[test]
-    fn zero_is_not_a_count_start_and_unknown_keys_reset() {
-        assert_eq!(run("0"), [ParseStep::Invalid]);
-        assert_eq!(run("gx"), [ParseStep::Pending, ParseStep::Invalid]);
-        assert_eq!(run("2<Esc>"), [ParseStep::Pending, ParseStep::Cancelled]);
-        let mut parser = NormalParser::default();
-        let _ = parser.feed(KeyInput::char('9'));
-        let _ = parser.feed(KeyInput::char('q'));
-        assert_eq!(parser.pending_keys(), "");
-    }
-
-    #[test]
-    fn huge_counts_saturate() {
-        let steps = run("99999999999999999999j");
-        assert_eq!(
-            steps.last(),
-            Some(&ParseStep::Complete(NormalCommand::Motion {
-                motion: Motion::Down,
-                count: count(999_999_999)
-            }))
-        );
+impl fmt::Display for VisualKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            VisualKind::Char => "v",
+            VisualKind::Line => "V",
+            VisualKind::Block => "<C-v>",
+        })
     }
 }

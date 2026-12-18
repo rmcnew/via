@@ -215,12 +215,13 @@ Asking for each batch before its milestone starts keeps phases from stalling.
 | Batch | Before | Crates | Notes |
 |-------|--------|--------|-------|
 | B1 | M0.2 | `clap`, `tracing`, `tracing-subscriber`, `tracing-appender`, `etcetera`, `futures`, `bytes`, `tokio-util`, `slotmap`, `unicode-segmentation`, `unicode-width`, `crossterm` (feature `event-stream`, ratatui's version); dev: `tempfile`, `insta`, `proptest`, a pseudo-terminal crate | Approved 2026-12-16, with `portable-pty` as the pseudo-terminal crate. `etcetera` turned out not to be needed: it reads the process environment directly, so `app::paths` resolves the XDG directories from an injected lookup instead. |
-| B2 | M1.1 | `encoding_rs`, `blake3`, `serde_json`, `notify`, `arboard`, `nix`; dev: a benchmark crate | Besides suspend, `nix` provides advisory locks (G8, M2.11), `openat` with `O_NOFOLLOW` (G22), and peer credentials (G23). Design §22 leaves the benchmark crate open (for example `criterion` or `divan`). |
+| B2 | M1.1 | `encoding_rs`, `blake3`, `serde_json`, `notify`, `arboard`, `nix`; dev: a benchmark crate | Approved 2026-12-17 with `rustix` in place of `nix` and `divan` as the benchmark crate; `arboard` is built without default features. Besides suspend, `nix` would have provided advisory locks (G8, M2.11), `openat` with `O_NOFOLLOW` (G22), and peer credentials (G23); `rustix` covers the first two. |
 | B3 | M2.10 | A shell-quoting crate, such as `shlex` | Not in design §24.2 (G11); a small, well-tested function is the alternative. |
 | B4 | M3.0 | `nucleo`, `ignore`, and any grammar crate beyond design §9.2's list | Grammar crates for the design §9.2 languages are approved. |
 | B5 | M5.0 | `lsp-types`, `async-lsp` | |
 | B6 | M6.1 | `imara-diff` | |
 | B7 | M7.3 | `zeroize` | Clears typed passwords and passphrases from memory (G23). |
+| — | M0 review | `rustix` (features `std`, `fs`) | Approved 2026-12-16 for `access(2)` (read-only detection). It was already in the tree through crossterm, at the same version. It also wraps `openat` with `O_NOFOLLOW` and `flock`, so B2 should check which of `nix`'s uses remain. |
 
 `openssh` and `openssh-sftp-client` (M7) and `agent-client-protocol` (M8) are core-stack crates.
 
@@ -262,7 +263,8 @@ Asking for each batch before its milestone starts keeps phases from stalling.
 Q11 (`:source`) stays deferred. Decided on 2026-12-16 for M0, as proposed: A1–A9, D31, D35, G1,
 G2, G3, G4, G15, and G17. Also decided on 2026-12-16: G9 (design D34: contracts are compiled
 out of every release build) and G19 (design D41: bounded look-ahead for matches that span
-lines).
+lines). Decided on 2026-12-17 for M1, as proposed: D23 (OSC 52 inside SSH sessions), D37, D38,
+Q13, Q14, G5 (100 ms timeout), G8 (`flock`), G14, G26, and G27.
 
 ### 3.5 CI evolution
 
@@ -307,6 +309,17 @@ change it:
   at startup are not replaced at once by the file's load message.
 - The pseudo-terminal harness rebuilds the screen from the output stream (ratatui writes only
   changed cells), and tests check what is on screen.
+- After the M0 code review: `ropey` is built without its default features, so LF is the only
+  line break; only the file the window shows is read at startup, as in Vim, and a request the
+  file queue cannot take fails that buffer's load with a "busy" error instead of leaving it in
+  Loading; files over `[files] max_file_size_mib` (default 1024 MiB) are refused; only regular
+  files are opened; `..` after a symbolic link is kept, as Vim's `simplify()` does; the event
+  loop holds at most 1024 queued events and the command line at most 64 KiB; duplicate option
+  names in `[editor]` are reported; fail-safe branches log violations through
+  `core::violation`; the state directories are private and refuse symbolic links; and logs,
+  crash reports, and standard error are sanitized (design §5.6, §19). A file is read-only by
+  Vim's rule: it has no write permission bits, or `access(2)` (through `rustix`) denies the
+  user write access.
 
 | Phase | Title | Size | Requires |
 |-------|-------|------|----------|
@@ -568,6 +581,54 @@ Insert, Replace, and Visual modes, registers, undo tree, dot repeat, macros, mar
 in any supported encoding, external-change detection, and crash recovery.
 
 **Before starting:** batch B2 approved; D23, D37, D38, Q13, Q14, G5, G8, and G14 decided.
+
+**Status:** done on 2026-12-17. Notes on the implementation, recorded in the design where they
+change it:
+
+- B2 was approved with `rustix` in place of `nix` and `divan` as the benchmark crate (design
+  §24.2).
+- The system clipboard and the journal writer each run on a thread of their own, because every
+  call they make blocks and their requests must stay in order (AGENTS §9).
+- Recovery data is kept only for buffers with a file name and is written from a buffer's first
+  change. Data left by another session stays until the buffer's first change replaces it or
+  the user deletes it, so "open without recovering" loses nothing. After any exit other than a
+  normal quit, shutdown also writes final snapshots, so they are written when the terminal went
+  away before the signal task saw the signal (design §5.7).
+- The file service checks every file it reads or writes against the skip list, as given and in
+  canonical form, and tells the core before the result, so no text of a skip-list file is
+  journaled outside the runtime directory (design §5.7).
+- Intentional differences from Vim are listed in the README ("Differences from Vim") and pinned
+  by unit tests. Every editing case that Vim can run agrees with Vim, so
+  `tests/editing/vim_deviations.toml` has no entries.
+- Still open: without a runtime directory (macOS), a skip-list file that must be written in
+  place is refused with an error rather than written after a question (G26). The
+  pseudo-terminal tests send SIGHUP while the terminal is still open, because the harness keeps
+  its side of the terminal open. A vanished terminal is covered in parts: the event-loop tests
+  check that closed input ends the loop with a failure status, and the SIGTERM and SIGHUP tests
+  run the shutdown step that then writes final snapshots.
+
+Baseline (M1.13), release build, Intel Core i5-5300U, Linux. The benchmarks run with
+`cargo bench --locked --bench baseline`, the end-to-end measurement with
+`cargo test --release --locked --all-features --test pty measure -- --ignored --nocapture`.
+
+| Measurement | Result | Target |
+|-------------|--------|--------|
+| Keystroke to frame, 1,000,000 lines, 400 keys (`j`, `x`, `u`) | median 1.0 ms, p95 2.4 ms, p99 4.6 ms, max 17 ms | NFR-1: p99 under 16 ms |
+| First frame, 10,000-line file, from process start | 24 ms | NFR-2: 100 ms |
+| Opening a 100 MiB file, from process start to the read message | 311 ms (loading alone: 200 ms) | NFR-3: 2 s |
+| Resident memory: 10,000 lines; 1,000,000 lines (55 MB); 100 MiB file | 12 MiB; 71 MiB; 127 MiB | NFR-4: base under 50 MiB |
+| Heap of an empty editor; a buffer of 10,000 lines; of 1,000,000 lines | 9 KB; 613 KB; 60 MB | NFR-4: proportional to text |
+| Full screen of text, 80×24; 200×60 | 0.34 ms; 1.3 ms | |
+| One `j` or `k` through the core, 1,000,000 lines | 0.37 ms | |
+| Inserting a character in the rope, 10,000; 1,000,000 lines | 6.1 µs; 4.8 µs | |
+| Recording and undoing a change, 10,000; 1,000,000 lines | 7.6 µs; 12 µs | |
+| Journal record for a keystroke: encoding; appending; appending with `fsync` | 1.2 µs; 1.3 µs; 3.7 ms | |
+| Snapshot of 10,000; 1,000,000 lines | 1.3 ms; 86 ms | |
+| Replaying 10,000 journal records | 67 ms | |
+
+Q14 is kept as decided: `fsync` after 1 s without requests costs one 4 ms call per pause, and
+compacting at 1 MiB or 10,000 records bounds replay to well under a second while a compaction
+snapshot of even a 1,000,000-line buffer takes under 0.1 s on the writer thread.
 
 | Phase | Title | Size | Requires |
 |-------|-------|------|----------|
@@ -2083,3 +2144,4 @@ design document (or in `AGENTS.md`, where noted).
 | 2026-12-16 | Revised after the plan review. Added A10 (contract cost, verified against `contracts` 0.6.11), A11 (no second read when decoding falls back), A12 (no automatic `git` in untrusted projects, verified with git 2.53), and A13 (live grep without a shell). Added G19–G29 (search-cache limits, path confinement, project configuration limits, container links, askpass hardening, name validation, terminal title, skip-list gaps, unencodable characters, stream limits, LSP resource operations) and revised G5, G8, G9, G11, G12, and G13. Strengthened panic-hook ordering, save-failure handling, journal-failure reporting, recovery ownership, state-file locking, the test-fake convention, release-resilient contract boundaries (§3.1), and the layering test. Fixed the prerequisites of M0.9 and M1.11. |
 | 2026-12-16 | Decided G9 (design D34: `contracts` is declared with `override_debug`, so no release build panics on a contract violation; `override_log` and the `log` dependency, with its approval batch, dropped) and G19 (design D41: a 64 MiB look-ahead for matches that span lines, a search cache kept current in place, and linear `:g` with `:s`; spike S10 added). A10 reduced to costly `old()` expressions and recorded in AGENTS §7.3. |
 | 2026-12-16 | M0 implemented. Recorded the M0 decisions as taken, dropped `etcetera` from B1, simplified the release-mode smoke test (no `test-util`), and added implementation notes to M0. |
+| 2026-12-16 | Fixed the M0 code review findings and recorded the resulting behavior in the M0 notes. Approved `rustix` for read-only detection (§3.3). |

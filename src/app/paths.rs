@@ -41,8 +41,8 @@ pub enum PathsError {
         "HOME is not set to an absolute path, so vied cannot find its configuration and state directories"
     )]
     NoHome,
-    /// A directory could not be created.
-    #[error("could not create directory {path}: {source}")]
+    /// A directory could not be created or made private.
+    #[error("could not set up the private directory {path}: {source}")]
     Create {
         /// The directory.
         path: PathBuf,
@@ -82,6 +82,30 @@ impl Dirs {
     #[must_use]
     pub fn crash_dir(&self) -> PathBuf {
         self.state.join("crash")
+    }
+
+    /// Where copies of files written in place are kept until the write succeeds.
+    #[must_use]
+    pub fn backup_dir(&self) -> PathBuf {
+        self.state.join("backup")
+    }
+
+    /// Where such copies of skip-list paths are kept (G26), if there is a runtime directory.
+    #[must_use]
+    pub fn runtime_backup_dir(&self) -> Option<PathBuf> {
+        self.runtime.as_ref().map(|dir| dir.join("backup"))
+    }
+
+    /// Where crash-recovery data goes (design §5.7).
+    #[must_use]
+    pub fn recovery_dir(&self) -> PathBuf {
+        self.state.join("recovery")
+    }
+
+    /// Where recovery data for skip-list paths goes (D38), if there is a runtime directory.
+    #[must_use]
+    pub fn runtime_recovery_dir(&self) -> Option<PathBuf> {
+        self.runtime.as_ref().map(|dir| dir.join("recovery"))
     }
 }
 
@@ -124,26 +148,125 @@ pub fn resolve(env: &dyn EnvLookup) -> Result<Dirs, PathsError> {
     })
 }
 
-/// Creates a directory (and its parents) that only the user can enter: mode 0700.
+/// Why vied refuses to use a path for its private files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UnsafePath {
+    /// The path is a symbolic link, which could lead anywhere.
+    #[error("it is a symbolic link")]
+    Symlink,
+    /// A directory was expected.
+    #[error("it is not a directory")]
+    NotADirectory,
+    /// A regular file was expected.
+    #[error("it is not a regular file")]
+    NotAFile,
+    /// The path named another file after it was opened.
+    #[error("it was replaced while being opened")]
+    Replaced,
+}
+
+fn unsafe_path(problem: UnsafePath) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, problem)
+}
+
+/// Checks that the object `opened` is the one `path` names now, without following a final
+/// symbolic link, so that a path swapped for a link after the checks is noticed.
+fn check_same(opened: &std::fs::Metadata, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let named = std::fs::symlink_metadata(path)?;
+    if named.file_type().is_symlink() {
+        return Err(unsafe_path(UnsafePath::Symlink));
+    }
+    if (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+        return Err(unsafe_path(UnsafePath::Replaced));
+    }
+    Ok(())
+}
+
+/// Creates a directory (and its parents) that only the user can enter, and makes an existing
+/// one so: mode 0700. Parents that already exist are left as they are, and may be symbolic
+/// links; the directory itself must be a real directory, not a symbolic link. Its mode is set
+/// through an open handle that is checked to be the directory the path names, so a path
+/// swapped meanwhile is refused rather than changed.
+///
+/// This is the blocking form, for the panic hook; startup uses [`ensure_private_dir`].
 ///
 /// # Errors
 ///
-/// Returns [`PathsError::Create`] if the directory cannot be created or its mode set.
-pub async fn ensure_private_dir(path: &Path) -> Result<(), PathsError> {
-    use std::os::unix::fs::PermissionsExt;
-    let err = |source| PathsError::Create {
-        path: path.to_path_buf(),
-        source,
-    };
-    tokio::fs::DirBuilder::new()
+/// Returns the I/O error if the directory cannot be created, opened, or changed, and one of
+/// kind [`io::ErrorKind::InvalidInput`] carrying an [`UnsafePath`] if the path is a symbolic
+/// link or not a directory.
+pub fn make_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(path)
+        .create(path)?;
+    let named = std::fs::symlink_metadata(path)?;
+    if named.file_type().is_symlink() {
+        return Err(unsafe_path(UnsafePath::Symlink));
+    }
+    if !named.is_dir() {
+        return Err(unsafe_path(UnsafePath::NotADirectory));
+    }
+    let dir = std::fs::File::open(path)?;
+    let opened = dir.metadata()?;
+    if !opened.is_dir() {
+        return Err(unsafe_path(UnsafePath::NotADirectory));
+    }
+    check_same(&opened, path)?;
+    dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+}
+
+/// Opens a file for appending that only the user can read: mode 0600, set on new and existing
+/// files. The file must be a regular file, not a symbolic link, and is checked through the open
+/// handle as in [`make_private_dir`].
+///
+/// # Errors
+///
+/// Returns the I/O error if the file cannot be opened or changed, and one of kind
+/// [`io::ErrorKind::InvalidInput`] carrying an [`UnsafePath`] if the path is a symbolic link
+/// or not a regular file.
+pub fn open_private_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        // Checked before opening, so that a FIFO or device is never opened.
+        Ok(named) if named.file_type().is_symlink() => {
+            return Err(unsafe_path(UnsafePath::Symlink));
+        }
+        Ok(named) if !named.is_file() => return Err(unsafe_path(UnsafePath::NotAFile)),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(unsafe_path(UnsafePath::NotAFile));
+    }
+    check_same(&opened, path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Creates a private directory as [`make_private_dir`] does, on a blocking thread.
+///
+/// # Errors
+///
+/// Returns [`PathsError::Create`] if the directory cannot be created or made private.
+pub async fn ensure_private_dir(path: &Path) -> Result<(), PathsError> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || make_private_dir(&owned))
         .await
-        .map_err(err)?;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .await
-        .map_err(err)
+        .unwrap_or_else(|join| Err(io::Error::other(join.to_string())))
+        .map_err(|source| PathsError::Create {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 #[cfg(test)]
@@ -176,13 +299,83 @@ mod tests {
         assert!(matches!(resolve(&relative), Err(PathsError::NoHome)));
     }
 
+    fn mode(path: &Path) -> io::Result<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o777)
+    }
+
+    fn unsafe_kind(error: &io::Error) -> Option<UnsafePath> {
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<UnsafePath>())
+            .copied()
+    }
+
     #[tokio::test]
     async fn private_directories_have_mode_0700() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().join("a/b");
         ensure_private_dir(&dir).await?;
-        assert_eq!(std::fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
+        // Finding M0-3.2: every directory created on the way is private, not only the last.
+        assert_eq!(mode(&tmp.path().join("a"))?, 0o700);
+        assert_eq!(mode(&dir)?, 0o700);
+        // An existing directory is made private.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        make_private_dir(&dir)?;
+        assert_eq!(mode(&dir)?, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn private_directories_refuse_symbolic_links_and_files() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere)?;
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755))?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link)?;
+        let error = make_private_dir(&link).err();
+        assert_eq!(
+            error.as_ref().and_then(unsafe_kind),
+            Some(UnsafePath::Symlink)
+        );
+        assert_eq!(mode(&elsewhere)?, 0o755, "the link's target is left alone");
+
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "")?;
+        let error = make_private_dir(&file).err();
+        assert!(error.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn private_files_are_0600_and_refuse_symbolic_links() -> io::Result<()> {
+        use std::io::Write;
+        let tmp = tempfile::tempdir()?;
+        let log = tmp.path().join("vied.log");
+        open_private_file(&log)?.write_all(b"one\n")?;
+        assert_eq!(mode(&log)?, 0o600);
+        open_private_file(&log)?.write_all(b"two\n")?;
+        assert_eq!(std::fs::read_to_string(&log)?, "one\ntwo\n");
+
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep")?;
+        let link = tmp.path().join("link.log");
+        std::os::unix::fs::symlink(&target, &link)?;
+        let error = open_private_file(&link).err();
+        assert_eq!(
+            error.as_ref().and_then(unsafe_kind),
+            Some(UnsafePath::Symlink)
+        );
+        assert_eq!(std::fs::read_to_string(&target)?, "keep");
+
+        let error = open_private_file(tmp.path()).err();
+        assert_eq!(
+            error.as_ref().and_then(unsafe_kind),
+            Some(UnsafePath::NotAFile)
+        );
         Ok(())
     }
 }

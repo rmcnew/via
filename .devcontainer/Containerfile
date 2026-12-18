@@ -6,6 +6,7 @@ FROM ghcr.io/canonical/ubuntu-26.04-rust-1.97-devcontainer:latest
 # - openssh-server: SSH tests (M7); the tests start their own sshd with a test configuration.
 # - clangd, golang-go, gopls: language-server tests (M5), with rust-analyzer below.
 # - nodejs: runs the Dev Containers CLI below.
+# - vim: the Vim differential tests in tests/editing.rs (M1.3).
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -20,6 +21,7 @@ RUN apt-get update \
         passt \
         podman \
         uidmap \
+        vim \
     && rm -rf /var/lib/apt/lists/*
 
 # rust-analyzer ships with the toolchain in the base image but is not on PATH.

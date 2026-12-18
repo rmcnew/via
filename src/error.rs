@@ -33,4 +33,49 @@ pub enum Error {
     /// A path is invalid.
     #[error(transparent)]
     Path(#[from] crate::core::location::PathError),
+    /// A change does not fit the text it is applied to.
+    #[error(transparent)]
+    Change(#[from] crate::core::text::ChangeError),
+    /// A motion failed.
+    #[error(transparent)]
+    Motion(#[from] crate::core::edit::motion::MotionError),
+    /// A text object was not found.
+    #[error(transparent)]
+    Object(#[from] crate::core::edit::textobj::ObjectError),
+    /// The change list has no entry in the direction asked for.
+    #[error(transparent)]
+    ChangeList(#[from] crate::core::marks::ChangeListError),
+    /// A file's bytes could not be decoded.
+    #[error(transparent)]
+    Decode(#[from] crate::files::DecodeError),
+    /// A character cannot be written in the file's encoding.
+    #[error(transparent)]
+    Unencodable(#[from] crate::files::Unencodable),
+    /// The system clipboard failed.
+    #[error(transparent)]
+    Clipboard(#[from] crate::clipboard::ClipboardError),
+    /// Crash-recovery data could not be read or written.
+    #[error(transparent)]
+    Persist(#[from] crate::persist::PersistError),
+    /// A crash-recovery file is malformed.
+    #[error(transparent)]
+    Format(#[from] crate::persist::format::FormatError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_errors_convert_with_their_message() {
+        let object = crate::core::edit::textobj::ObjectError;
+        let message = object.to_string();
+        let error: Error = object.into();
+        assert_eq!(error.to_string(), message);
+        let decode = crate::files::DecodeError::UnknownEncoding("x");
+        let message = decode.to_string();
+        let error = Error::from(decode);
+        assert!(matches!(error, Error::Decode(_)));
+        assert_eq!(error.to_string(), message);
+    }
 }
